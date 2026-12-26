@@ -158,10 +158,10 @@ impl Gallery {
     }
 }
 
-/// A picture as large as it can be in a square, without being stretched.
-pub fn fitted(p: Arc<RenderImage>, (w, h): (u32, u32), side: f32, scale: f32, round: f32) -> impl IntoElement {
+/// A picture as large as it can be in the room for it, without being stretched.
+pub fn fitted(p: Arc<RenderImage>, (w, h): (u32, u32), room: (f32, f32), scale: f32, round: f32) -> impl IntoElement {
     let (w, h) = (w.max(1) as f32 / scale, h.max(1) as f32 / scale);
-    let by = (side / w).min(side / h).min(1.);
+    let by = (room.0 / w).min(room.1 / h).min(1.);
     picture(p, round).w(px(w * by)).h(px(h * by)).flex_none()
 }
 

@@ -93,7 +93,11 @@ pub fn picture(name: &str, side: u32) -> Pixels {
     let seed = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     let random = |n: u32| (seed.wrapping_mul(2_654_435_761).wrapping_add(n.wrapping_mul(974_711_561)) >> 8) as f32 % 997. / 997.;
     let (w, h) = if random(9) < 0.2 { (side * 3 / 4, side) } else { (side, side * 3 / 4) };
-    let (dark, light) = ([22. + 20. * random(1), 30. + 24. * random(2), 48. + 40. * random(3)], [150. + 90. * random(4), 160. + 50. * random(5), 190. + 60. * random(6)]);
+    // From cold blue to the sand of a warm evening.
+    let warm = random(4) * random(4);
+    let deep = 0.7 + 0.5 * random(1);
+    let mix = |a: f32, b: f32| a + (b - a) * warm;
+    let (dark, light) = ([mix(14., 52.) * deep, mix(30., 40.) * deep, mix(58., 48.) * deep], [mix(140., 246.), mix(188., 200.), mix(232., 164.)]);
     let level = 0.30 + 0.2 * random(7);
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {

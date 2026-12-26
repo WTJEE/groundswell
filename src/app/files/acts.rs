@@ -135,11 +135,11 @@ pub fn dropped(paths: &[PathBuf], to: &Path, m: Modifiers) -> Option<Job> {
 
 /// What takes back what was done.
 fn back(job: &Job, done: &Done) -> Option<Job> {
-    let made = || done.changes.iter().filter_map(|c| c.to.clone()).collect::<Vec<_>>();
+    let made = || done.changes.iter().map(|c| c.to.clone()).collect::<Vec<_>>();
     let undo = match job {
         Job::Copy(..) | Job::NewFolder(_) => Job::Recycle(made()),
-        Job::Move(..) | Job::MoveEach(_) | Job::Rename(..) => Job::MoveEach(done.changes.iter().filter_map(|c| Some((c.to.clone()?, c.from.clone()))).collect()),
-        Job::Recycle(_) => Job::Restore(done.changes.iter().filter_map(|c| c.bin.clone()).collect()),
+        Job::Move(..) | Job::MoveEach(_) | Job::Rename(..) => Job::MoveEach(done.changes.iter().map(|c| (c.to.clone(), c.from.clone())).collect()),
+        Job::Recycle(_) => Job::Restore(done.changes.iter().filter(|c| c.bin).map(|c| c.to.clone()).collect()),
         Job::Restore(_) | Job::Erase(_) => return None,
     };
     let something = match &undo {
@@ -373,7 +373,7 @@ impl Files {
         if self.undo.len() > 50 {
             self.undo.remove(0);
         }
-        let made: Vec<PathBuf> = done.changes.iter().filter_map(|c| c.to.clone()).collect();
+        let made: Vec<PathBuf> = done.changes.iter().filter(|c| !c.bin).map(|c| c.to.clone()).collect();
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.wait = (!made.is_empty()).then(|| (made.clone(), matches!(job, Job::NewFolder(_)) && !undoing));
         }
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn taking_back() {
-        let change = |from: &str, to: &str| Change { from: from.into(), to: Some(to.into()), bin: None };
+        let change = |from: &str, to: &str| Change { from: from.into(), to: to.into(), bin: false };
         let done = Done { changes: vec![change("a", "b")], trouble: None };
         assert_eq!(back(&Job::Rename("a".into(), "b".into()), &done), Some(Job::MoveEach(vec![("b".into(), "a".into())])));
         assert_eq!(back(&Job::Copy(vec!["a".into()], "x".into()), &done), Some(Job::Recycle(vec!["b".into()])));

@@ -213,6 +213,7 @@ pub struct Files {
     dragged: Arc<Vec<PathBuf>>,
     /// How many items stand side by side.
     columns: usize,
+    cell_width: f32,
     first: bool,
 }
 
@@ -256,7 +257,7 @@ fn place(typed: &str, here: &Path) -> Option<PathBuf> {
 }
 
 /// With GROUNDSWELL_TIMES set, says how long after the start of the program something was.
-fn time(what: impl FnOnce() -> String) {
+pub fn time(what: impl FnOnce() -> String) {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -333,10 +334,10 @@ impl Files {
             on_name: false,
             dragged: Arc::default(),
             columns: 1,
+            cell_width: 100.,
             first: true,
         };
         let home = || std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from);
-        let folder = folder.filter(|f| !f.starts_with("--"));
         cx.on_release(|this, _| if !super::demo() { this.store.save() }).detach();
         let start = if demo {
             (me.places, me.drives) = (demo::usual(), demo::drives());

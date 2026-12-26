@@ -124,6 +124,8 @@ impl Files {
     pub fn list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let wide = f32::from(window.viewport_size().width) - self.store.side - BAR - 2. * EDGE;
         self.columns = ((wide / self.cell().0) as usize).max(1);
+        // What is left over is shared by all.
+        self.cell_width = (wide / self.columns as f32).floor();
         let t = self.tab();
         let empty = t.rows.shown.is_empty();
         let body = if empty {
@@ -299,7 +301,7 @@ impl Files {
     }
 
     fn row_at(&self, p: Point<Pixels>) -> Option<usize> {
-        let (columns, w) = if self.store.grid { (self.columns, self.cell().0) } else { (1, f32::MAX) };
+        let (columns, w) = if self.store.grid { (self.columns, self.cell_width) } else { (1, f32::MAX) };
         let column = ((f32::from(p.x) - EDGE) / w).floor();
         let row = (f32::from(p.y) / self.line_height()).floor() * columns as f32 + column;
         (column >= 0. && column < columns as f32 && row >= 0. && row < self.tab().rows.shown.len() as f32).then_some(row as usize)
@@ -313,7 +315,7 @@ impl Files {
             return self.let_go(cx);
         }
         let at = self.within(e.position);
-        let (grid, columns, cell, line, text) = (self.store.grid, self.columns, self.cell().0, self.line_height(), self.store.text as f32 / 100.);
+        let (grid, columns, cell, line, text) = (self.store.grid, self.columns, self.cell_width, self.line_height(), self.store.text as f32 / 100.);
         let base = self.base();
         match &mut self.hold {
             Some(Hold::Band { from, to, before }) => {
@@ -450,7 +452,7 @@ impl Files {
     }
 
     fn cells(&mut self, lines: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let ((w, h), side, columns) = (self.cell(), self.store.picture, self.columns);
+        let (w, h, side, columns) = (self.cell_width, self.cell().1, self.store.picture, self.columns);
         let scale = window.scale_factor();
         let number = if self.cut.is_some() { paste::number() } else { 0 };
         let (f, shown) = (self.tab().folder.clone(), self.tab().rows.shown.clone());
@@ -465,7 +467,7 @@ impl Files {
                         let dim = it.is(HIDDEN) || self.is_cut(&f, at, number);
                         let icon = (side * 0.55).min(ICONS.1);
                         let picture = match if dir { None } else { self.gallery.inside(&f, at, side) } {
-                            Some((p, size)) => fitted(p, size, side * 0.8, scale, 6.).into_any_element(),
+                            Some((p, size)) => fitted(p, size, (side, side * 0.8), scale, 6.).into_any_element(),
                             None if dir => stand_in(true, "", side * 0.7),
                             None => self.gallery.icon(&f, at, true).map_or_else(|| stand_in(false, f.ext(at), icon), |p| crate::ui::picture(p, 0.).size(px(icon)).flex_none().into_any_element()),
                         };

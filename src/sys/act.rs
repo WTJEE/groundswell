@@ -1,8 +1,9 @@
 //! Copies, moves, renames and deletes files the way the Explorer does it: Windows shows how
 //! far it is, asks what to do with files of the same name, and remembers how to undo it.
 
-use super::{com_shell, thread, wide};
+use super::{Wide, com_shell, thread, wide};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
@@ -11,7 +12,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, Ref, Result, implement, s};
+use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement, s};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Job {
@@ -22,25 +23,21 @@ pub enum Job {
     MoveEach(Vec<(PathBuf, PathBuf)>),
     /// To the Recycle Bin.
     Recycle(Vec<PathBuf>),
-    /// Out of the Recycle Bin again.
-    Restore(Vec<Id>),
+    /// Out of the Recycle Bin again. These are the names the files have in there.
+    Restore(Vec<PathBuf>),
     /// For good.
     Erase(Vec<PathBuf>),
     Rename(PathBuf, String),
     NewFolder(PathBuf),
 }
 
-/// How Windows names an item, in one piece. Things in the Recycle Bin have no better name.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Id(Vec<u16>);
-
 /// What happened to one file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub from: PathBuf,
-    /// Where it is now, unless it is in the Recycle Bin.
-    pub to: Option<PathBuf>,
-    pub bin: Option<Id>,
+    pub to: PathBuf,
+    /// It is in the Recycle Bin.
+    pub bin: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,17 +56,6 @@ fn path(item: &IShellItem) -> PathBuf {
     }
 }
 
-fn id(item: &IShellItem) -> Option<Id> {
-    unsafe {
-        let p = SHGetIDListFromObject(item).ok()?;
-        let bytes = std::slice::from_raw_parts(p as *const u8, ILGetSize(Some(p)) as usize);
-        // In units of 16 bits, because Windows reads numbers from it.
-        let out = bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b.get(1).copied().unwrap_or(0)])).collect();
-        CoTaskMemFree(Some(p as *const _));
-        Some(Id(out))
-    }
-}
-
 /// Hears from Windows about each file.
 #[implement(IFileOperationProgressSink)]
 struct Sink(Rc<RefCell<Vec<Change>>>);
@@ -78,7 +64,7 @@ impl Sink_Impl {
     fn note(&self, from: PathBuf, new: Ref<IShellItem>, done: HRESULT, bin: bool) -> Result<()> {
         // Files that were skipped are no failure, but nothing came of them either.
         if let (true, Some(new)) = (done.is_ok(), new.as_ref()) {
-            self.0.borrow_mut().push(if bin { Change { from, to: None, bin: id(new) } } else { Change { from, to: Some(path(new)), bin: None } });
+            self.0.borrow_mut().push(Change { from, to: path(new), bin });
         }
         Ok(())
     }
@@ -140,14 +126,19 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 }
 
+/// The shell only knows paths with backslashes.
+fn slashed(p: &Path) -> Wide {
+    wide(&p.to_string_lossy().replace('/', "\\"))
+}
+
 fn item(p: &Path) -> Result<IShellItem> {
-    unsafe { SHCreateItemFromParsingName(wide(&p.to_string_lossy()).ptr(), None) }
+    unsafe { SHCreateItemFromParsingName(slashed(p).ptr(), None) }
 }
 
 /// Many files as one thing for the shell.
 pub fn items(paths: &[PathBuf]) -> Result<IShellItemArray> {
     unsafe {
-        let ids: Vec<*const ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(wide(&p.to_string_lossy()).ptr()) as *const ITEMIDLIST).filter(|p| !p.is_null()).collect();
+        let ids: Vec<*const ITEMIDLIST> = paths.iter().map(|p| ILCreateFromPathW(slashed(p).ptr()) as *const ITEMIDLIST).filter(|p| !p.is_null()).collect();
         if ids.is_empty() {
             return Err(HRESULT(0x8007_0002_u32 as i32).into());
         }
@@ -157,13 +148,22 @@ pub fn items(paths: &[PathBuf]) -> Result<IShellItemArray> {
     }
 }
 
-fn restore(ids: &[Id]) -> Result<()> {
+/// Asks the Recycle Bin to put files back. It knows where each came from, but only for the
+/// items it lists itself, so they have to be found in there.
+fn restore(names: &[PathBuf]) -> Result<()> {
     unsafe {
-        for id in ids {
-            let item: IShellItem = SHCreateItemFromIDList(id.0.as_ptr() as *const ITEMIDLIST)?;
-            let menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
-            let call = CMINVOKECOMMANDINFO { cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32, fMask: SEE_MASK_FLAG_NO_UI, lpVerb: PCSTR(s!("undelete").0), nShow: SW_SHOWNORMAL.0, ..Default::default() };
-            menu.InvokeCommand(&call)?;
+        let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        let list: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
+        let mut left: HashSet<String> = names.iter().map(|n| n.to_string_lossy().to_lowercase()).collect();
+        while !left.is_empty() {
+            let mut next = [None];
+            _ = list.Next(&mut next, None);
+            let Some(item) = next[0].take() else { return Err(HRESULT(0x8007_0002_u32 as i32).into()) };
+            if left.remove(&path(&item).to_string_lossy().to_lowercase()) {
+                let menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
+                let call = CMINVOKECOMMANDINFO { cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32, fMask: SEE_MASK_FLAG_NO_UI, lpVerb: s!("undelete"), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+                menu.InvokeCommand(&call)?;
+            }
         }
         Ok(())
     }
@@ -173,8 +173,8 @@ fn restore(ids: &[Id]) -> Result<()> {
 pub fn work(job: &Job, window: isize, quiet: bool) -> Done {
     let changes = Rc::new(RefCell::new(vec![]));
     let run = || -> Result<()> {
-        if let Job::Restore(ids) = job {
-            return restore(ids);
+        if let Job::Restore(names) = job {
+            return restore(names);
         }
         unsafe {
             let all: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -286,7 +286,7 @@ mod tests {
     #[ignore = "changes files and puts one into the Recycle Bin for a moment"]
     fn files_go_where_they_should() {
         com_shell();
-        let root = PathBuf::from(std::env::var_os("GROUNDSWELL_TEST_ROOT").expect("a folder for tests")).join(format!("act-{}", std::process::id()));
+        let root = PathBuf::from(std::env::var("GROUNDSWELL_TEST_ROOT").expect("a folder for tests").replace('/', "\\")).join(format!("act-{}", std::process::id()));
         let there = root.join("there");
         std::fs::create_dir_all(&there).unwrap();
         let (a, b) = (root.join("a.txt"), root.join("ł b.txt"));
@@ -297,13 +297,13 @@ mod tests {
             assert_eq!(done.trouble, None, "{job:?}");
             done.changes
         };
-        let to = |c: &[Change]| c.iter().map(|c| c.to.clone().unwrap_or_default()).collect::<Vec<_>>();
+        let to = |c: &[Change]| c.iter().map(|c| c.to.clone()).collect::<Vec<_>>();
 
         assert_eq!(to(&ok(Job::Copy(vec![a.clone(), b.clone()], there.clone()))), [there.join("a.txt"), there.join("ł b.txt")]);
         let twin = to(&ok(Job::Copy(vec![a.clone()], root.clone())));
         assert!(twin[0] != a && twin[0].exists() && a.exists());
         let renamed = ok(Job::Rename(b.clone(), "c.txt".into()));
-        assert_eq!(renamed, [Change { from: b.clone(), to: Some(root.join("c.txt")), bin: None }]);
+        assert_eq!(renamed, [Change { from: b.clone(), to: root.join("c.txt"), bin: false }]);
         ok(Job::MoveEach(vec![(root.join("c.txt"), b.clone())]));
         assert!(b.exists());
         let folder = to(&ok(Job::NewFolder(root.clone())));
@@ -314,7 +314,7 @@ mod tests {
 
         let gone = ok(Job::Recycle(vec![a.clone()]));
         assert!(!a.exists());
-        ok(Job::Restore(vec![gone[0].bin.clone().expect("in the bin")]));
+        ok(Job::Restore(vec![gone[0].to.clone()]));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
         ok(Job::Erase(vec![a.clone(), there.clone()]));
         assert!(!a.exists() && !there.exists());
