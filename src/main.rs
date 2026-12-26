@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
 mod day;
 mod demo;
 mod dust;
@@ -37,6 +38,10 @@ fn main() {
         ["--trial"] => {
             desk::TRIAL.store(true, std::sync::atomic::Ordering::SeqCst);
             return run(bars);
+        }
+        [word @ ("--files" | "--tasks" | "--clean"), ..] => {
+            let (word, rest) = (word.to_string(), args[1..].iter().filter(|a| *a != "--demo").cloned().collect());
+            return run(move |cx| app::main(&word, rest, cx));
         }
         _ => {}
     }

@@ -16,8 +16,9 @@ pub mod start;
 pub use icons::icon;
 pub use sheet::{close, start_key, toggle};
 
-use gpui::prelude::*;
-use gpui::*;
+// The programs in `app` draw with the same things.
+pub use gpui::prelude::*;
+pub use gpui::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
