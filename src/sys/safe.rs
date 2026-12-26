@@ -236,7 +236,7 @@ impl Taken {
         if !allowed() {
             return Err(Why::Off);
         }
-        let how = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
+        let how = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0) };
         let done = unsafe { SetFileInformationByHandle(self.0.0, FileDispositionInfoEx, &how as *const _ as *const c_void, size_of_val(&how) as u32) };
         done.or_else(|e| {
             // Drives that are not NTFS only know the old way.

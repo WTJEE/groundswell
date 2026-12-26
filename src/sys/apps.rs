@@ -104,7 +104,7 @@ pub fn class(hwnd: HWND) -> String {
 }
 
 /// Whether the window belongs on a taskbar.
-fn shown(hwnd: HWND) -> bool {
+pub fn shown(hwnd: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
