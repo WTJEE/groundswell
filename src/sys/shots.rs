@@ -4,7 +4,7 @@
 //! One thread does all of it, and sleeps until Windows or the interface wakes it.
 
 use super::dib::{self, Picture};
-use super::{Event, Pixels, Tx, clip, com_shell, thread, wide};
+use super::{Event, Pixels, Tx, clip, com_shell, drag, thread, wide};
 use crate::keep::Shots as Conf;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -417,7 +417,10 @@ impl Keeper {
                 self.clean = Instant::now();
                 self.look();
             }
-            Do::Look => self.look(),
+            Do::Look => {
+                self.look();
+                self.all.first().into_iter().for_each(|s| drag::warm(&s.path));
+            }
             Do::Tiles(ids) => self.wanted = ids.into(),
             Do::Large(id, w, h) => self.large = Some((id, w, h)),
             Do::Enough => {
@@ -621,6 +624,7 @@ impl Keeper {
         self.all.push(Shot { id, own: self.dir.is_some() && path.parent() == self.dir.as_deref(), path, at, when: local(at), size, bytes });
         self.changed();
         self.tell(News::New(id, small));
+        self.find(id).into_iter().for_each(|s| drag::warm(&s.path));
         self.clean = Instant::now();
     }
 
@@ -933,5 +937,55 @@ mod tests {
         ask.send(Do::Taken(Raw::Dib(picture(91).dib())));
         std::thread::sleep(Duration::from_millis(200));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Processor time of the whole process, in milliseconds, and its most memory, in megabytes.
+    fn used() -> (u64, usize) {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let (mut a, mut b, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let mut m = PROCESS_MEMORY_COUNTERS::default();
+        unsafe {
+            GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user).unwrap();
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32).unwrap();
+        }
+        let of = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) / 10_000;
+        (of(kernel) + of(user), m.PeakPagefileUsage >> 20)
+    }
+
+    #[test]
+    #[ignore = "takes a while; run it alone with --nocapture for the numbers"]
+    fn what_it_costs() {
+        let (own, theirs) = (Place::new("own"), Place::new("theirs"));
+        (0..2000).for_each(|i| _ = theirs.file(&format!("{i}.png"), 900, 1));
+        let (tx, rx) = async_channel::unbounded();
+        let ask = super::start_in(tx, Conf::default(), 1.0, Some(own.0.clone()), vec![theirs.0.clone()]);
+        std::thread::sleep(Duration::from_millis(500));
+        let before = used().0;
+        std::thread::sleep(Duration::from_secs(5));
+        println!("idle: {} milliseconds of processor time in 5 seconds until now", used().0 - before);
+        for (w, h) in [(1920, 1080), (3840, 2160), (11_520, 2160)] {
+            // Windows with text: flat areas and small busy ones.
+            let p = Picture::new(w, h, |x, y| {
+                let busy = (x / 9 + y / 14) % 3 == 0 && x % 900 < 500;
+                let v = if busy { (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)).wrapping_mul(2_654_435_761) >> 25 } else { x / 900 * 9 };
+                [40, (v / 2) as u8, v as u8]
+            });
+            let d = p.dib();
+            drop(p);
+            let t = Instant::now();
+            ask.send(Do::Taken(Raw::Dib(d)));
+            while !matches!(rx.try_recv(), Ok(Event::Shots(News::New(..)))) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!("{w} x {h}: {} milliseconds until it is a file and on the bar, {} MB at most", t.elapsed().as_millis(), used().1);
+        }
+        let t = Instant::now();
+        ask.send(Do::Clear);
+        while !matches!(rx.try_recv(), Ok(Event::Shots(News::All(a))) if a.is_empty()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("folder with 2000 files read in less than {} milliseconds until now", t.elapsed().as_millis());
     }
 }

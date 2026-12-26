@@ -22,6 +22,13 @@ pub fn data(files: &[PathBuf]) -> windows::core::Result<IDataObject> {
     }
 }
 
+/// The first time Windows takes ten times as long, because it loads much of the shell. That is
+/// better done before anyone drags, and on a thread that has time.
+pub fn warm(file: &std::path::Path) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| _ = data(&[file.into()]));
+}
+
 /// Drags until the button is released. Says whether another program took the files. With
 /// `keep` they can only be copied, never moved away.
 ///
@@ -119,7 +126,7 @@ impl<T> Pull<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pull, data};
+    use super::{Pull, begin, data};
     use std::path::PathBuf;
     use std::time::Instant;
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
@@ -165,6 +172,21 @@ mod tests {
         // Nothing to drag is an error, not a drag with nothing in it.
         assert!(data(&files[..1]).is_err());
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// Nobody holds this file, and even if someone holds the mouse right now there is no such file.
+    #[test]
+    fn a_drag_that_came_too_late_ends_at_once() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG};
+        crate::sys::com_shell();
+        let told = begin(0, vec![PathBuf::from(r"C:\nothing\here.png")], true);
+        assert!(told.try_recv().is_err());
+        let mut m = MSG::default();
+        unsafe {
+            _ = GetMessageW(&mut m, None, 0, 0);
+            DispatchMessageW(&m);
+        }
+        assert_eq!(told.try_recv(), Ok(false));
     }
 
     #[test]
