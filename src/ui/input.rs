@@ -239,13 +239,14 @@ impl Focusable for TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let me = cx.entity();
+        let high = (window.text_style().font_size.to_pixels(window.rem_size()) * 1.5).max(px(24.));
         div()
             .id("text-input")
             .track_focus(&self.focus)
             .w_full()
-            .h(px(24.))
+            .h(high)
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))

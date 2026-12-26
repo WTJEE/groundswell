@@ -33,6 +33,9 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "close" => (false, r#"<path d="m6.500 6.500 11 11M17.500 6.500l-11 11"/>"#),
         "min" => (false, r#"<path d="M6 12.500h12"/>"#),
         "max" => (false, r#"<rect x="6.500" y="6.500" width="11" height="11" rx="1.800"/>"#),
+        "bar" => (false, r#"<rect x="3.500" y="8" width="17" height="8" rx="2.500"/><path d="M7 12h.01M10.500 12h.01M17 12h-3"/>"#),
+        "undo" => (false, r#"<path d="M8.500 5.500 4.500 9.500l4 4M4.500 9.500H14a5 5 0 0 1 0 10h-4"/>"#),
+        "redo" => (false, r#"<path d="m15.500 5.500 4 4-4 4M19.500 9.500H10a5 5 0 0 0 0 10h4"/>"#),
         "back" => (false, r#"<path d="M14.500 5.500 8 12l6.500 6.500"/>"#),
         "down" => (false, r#"<path d="M5.500 9.500 12 16l6.500-6.500"/>"#),
         "expand" => (false, r#"<path d="M5.500 14.500 12 8l6.500 6.500"/>"#),
@@ -90,5 +93,5 @@ impl AssetSource for Icons {
 }
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
-    svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(color)
+    svg().path(format!("icons/{name}.svg")).size(super::grown(size)).flex_none().text_color(color)
 }

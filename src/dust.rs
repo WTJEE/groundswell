@@ -8,7 +8,7 @@ use image::{Frame, RgbaImage};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Points of a marble head: place, direction of the surface, weight.
@@ -68,7 +68,30 @@ fn add_soft(plane: &mut [u16], (w, h): Area, x: f32, y: f32, v: f32) {
     }
 }
 
-static INK: LazyLock<Vec<[u8; 4]>> = LazyLock::new(|| {
+type Ink = Arc<Vec<[u8; 4]>>;
+
+/// Brightness as colour, made anew only when another colour is chosen.
+fn ink() -> Ink {
+    static INK: Mutex<Option<(u32, Ink)>> = Mutex::new(None);
+    let colour = crate::ui::accent();
+    let mut ink = INK.lock().unwrap_or_else(|e| e.into_inner());
+    match &*ink {
+        Some((c, i)) if *c == colour => i.clone(),
+        _ => ink.insert((colour, Arc::new(mix(&tones(colour))))).1.clone(),
+    }
+}
+
+/// The depths and heights of a colour, as far apart as those of the blue.
+fn tones(colour: u32) -> [[f32; 3]; 4] {
+    if colour == crate::looks::BLUE {
+        return TONES;
+    }
+    let c = [16, 8, 0].map(|s| (colour >> s & 255) as f32 / 255.0);
+    let full = c.map(|v| (v - 0.17 * (1.0 - v)).max(0.0));
+    [[0.0; 3], full.map(|v| 0.51 * v.powf(1.3)), full, c.map(|v| 1.0 - 0.14 * (1.0 - v))]
+}
+
+fn mix(tones: &[[f32; 3]; 4]) -> Vec<[u8; 4]> {
     (0..LEVELS)
         .map(|i| {
             // Deep for a long way, pale only where a lot of light meets.
@@ -76,16 +99,16 @@ static INK: LazyLock<Vec<[u8; 4]>> = LazyLock::new(|| {
             let stops = [0.0, 0.22, 0.60, 1.0];
             let s = (0..2).find(|s| v < stops[s + 1]).unwrap_or(2);
             let k = (v - stops[s]) / (stops[s + 1] - stops[s]);
-            let [r, g, b]: [u8; 3] = std::array::from_fn(|c| ((TONES[s][c] + (TONES[s + 1][c] - TONES[s][c]) * k) * 255.0 + 0.5) as u8);
+            let [r, g, b]: [u8; 3] = std::array::from_fn(|c| ((tones[s][c] + (tones[s + 1][c] - tones[s][c]) * k) * 255.0 + 0.5) as u8);
             [b, g, r, 255]
         })
         .collect()
-});
+}
 
 /// Turns the plane into a picture and clears it for the next one.
 fn develop(plane: &mut [u16], (w, h): Area) -> Arc<RenderImage> {
     let mut out = vec![0u8; w * h * 4];
-    let ink: &[[u8; 4]] = &INK;
+    let ink = ink();
     for (out, plane) in out.chunks_exact_mut(w * 4).zip(plane.chunks_exact_mut(w)) {
         // Above the waves there is nothing.
         if plane.iter().fold(0, |all, v| all | v) == 0 {
@@ -143,6 +166,8 @@ pub struct Tide {
     /// Counts the steps. Bars of the same size share the picture of a step.
     pub step: u64,
     drawn: Vec<(u64, [f32; 3], Arc<RenderImage>)>,
+    /// Height and light as chosen, if not the normal ones.
+    sea: Option<(f32, f32)>,
 }
 
 /// How far a wave travels in one step, in points of the interface.
@@ -174,9 +199,19 @@ impl Tide {
         true
     }
 
-    /// The picture of this step, and those that nobody shows any more.
-    pub fn show(&mut self, w: f32, h: f32, scale: f32) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>) {
+    /// How high the waves are and how bright, 1 for the normal ones. Shows also in a sea that lies still.
+    pub fn shape(&mut self, high: f32, light: f32) {
+        self.sea = Some((high, light));
+        self.step += 1;
+    }
+
+    /// The picture of this step, and those that nobody shows any more. While the bar itself
+    /// changes its height, one picture for each step is enough: it is stretched.
+    pub fn show(&mut self, w: f32, h: f32, scale: f32, changing: bool) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>) {
         let want = [w, h, scale];
+        if changing && let Some(d) = self.drawn.iter().rev().find(|d| d.0 == self.step && d.1[0] == w && d.1[2] == scale) {
+            return (d.2.clone(), vec![]);
+        }
         if let Some(d) = self.drawn.iter().find(|d| d.0 == self.step && d.1 == want) {
             return (d.2.clone(), vec![]);
         }
@@ -196,7 +231,9 @@ impl Tide {
     }
 
     fn draw(&mut self, w: f32, h: f32, scale: f32) -> Arc<RenderImage> {
-        const ROWS: usize = 9;
+        let (high, light) = self.sea.unwrap_or((1.0, 1.0));
+        // A higher bar needs more rows for the same dust.
+        let rows = ((h / 5.4).round() as usize).clamp(9, 16);
         let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
         let mut plane = std::mem::take(&mut self.plane);
         plane.clear();
@@ -205,8 +242,8 @@ impl Tide {
         let t = self.time;
         let step = w / n as f32;
         let loud: Vec<f32> = (0..n).map(|i| self.at(((i as f32 + 0.5) * step - w / 2.0).abs())).collect();
-        for r in 0..ROWS {
-            let d = r as f32 / (ROWS - 1) as f32;
+        for r in 0..rows {
+            let d = r as f32 / (rows - 1) as f32;
             let start = 0.005 * step;
             let mut parts = [
                 Turn::new(0.62, start * 1.5 - t * 1.3 + d * 2.2, 0.01 * step * 1.5),
@@ -216,8 +253,8 @@ impl Tide {
             for (i, &loud) in loud.iter().enumerate() {
                 let x = (i as f32 + 0.5) * step;
                 let wave: f32 = parts.iter_mut().map(Turn::next).sum();
-                let y = 0.96 - 0.62 * d * (0.72 + 0.28 * loud) - (0.13 + 0.30 * loud) * (0.5 + 0.5 * d) * (wave + 0.42);
-                let v = (560.0 + 760.0 * loud) * (1.0 - 0.55 * d) * (0.35 + 0.65 * smooth(wave * 0.6 + 0.5));
+                let y = 0.96 - high * (0.62 * d * (0.72 + 0.28 * loud) + (0.13 + 0.30 * loud) * (0.5 + 0.5 * d) * (wave + 0.42));
+                let v = light * (560.0 + 760.0 * loud) * (1.0 - 0.55 * d) * (0.35 + 0.65 * smooth(wave * 0.6 + 0.5));
                 let shift = if r % 2 == 0 { 0.0 } else { 2.3 };
                 add_big(&mut plane, area, (x + shift) * scale, y * area.1 as f32, v * if scale >= 1.5 { 1.0 } else { 0.66 });
             }
@@ -366,15 +403,33 @@ mod tests {
     #[test]
     fn bars_of_one_size_share_a_picture() {
         let mut t = Tide::default();
-        let (a, b) = (t.show(200.0, 48.0, 1.0).0, t.show(200.0, 48.0, 1.0).0);
-        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &t.show(300.0, 48.0, 1.0).0));
+        let (a, b) = (t.show(200.0, 48.0, 1.0, false).0, t.show(200.0, 48.0, 1.0, false).0);
+        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &t.show(300.0, 48.0, 1.0, false).0));
         // Every picture is handed back once, so that none stays with the graphics card.
         let back: usize = (0..50).map(|_| {
             t.drift();
-            t.show(200.0, 48.0, 1.0).1.len()
+            t.show(200.0, 48.0, 1.0, false).1.len()
         }).sum();
         assert_eq!(back + t.drawn.len(), 52);
         assert!(t.drawn.len() <= 5);
+    }
+
+    #[test]
+    fn a_bar_that_changes_its_height_stretches_the_picture() {
+        let mut t = Tide::default();
+        let a = t.show(200.0, 48.0, 1.0, false).0;
+        assert!(Arc::ptr_eq(&a, &t.show(200.0, 53.0, 1.0, true).0));
+        assert!(!Arc::ptr_eq(&a, &t.show(200.0, 53.0, 1.0, false).0));
+    }
+
+    #[test]
+    fn any_sea_can_be_drawn() {
+        let mut t = Tide::default();
+        (0..60).for_each(|_| t.hear(1.0));
+        for (h, high, light) in [(36.0, 0.3, 0.2), (96.0, 2.0, 2.0), (48.0, 2.0, 0.2)] {
+            t.shape(high, light);
+            t.show(400.0, h, 1.5, false);
+        }
     }
 
     #[test]

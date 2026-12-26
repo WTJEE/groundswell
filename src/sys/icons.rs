@@ -16,7 +16,7 @@ pub struct Icon {
 }
 
 /// The sizes above, in pixels of the screen.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Sizes(pub u32, pub u32);
 
 /// Who asks for an icon: its name, and where it may be found.

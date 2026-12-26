@@ -2,15 +2,15 @@
 
 use super::input::{InputEvent, TextInput};
 use super::living::{Kind, Living};
+use super::grown as px;
 use super::*;
-use crate::hub::Hub;
+use crate::hub::{Hub, Panel};
 use crate::keep::Pin;
 use crate::sys::desk::{self, Leave};
 use crate::sys::files::{self, Hit, rank};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-pub const SIZE: (f32, f32) = (640., 620.);
 const FOOT: f32 = 58.0;
 const ICON: f32 = 40.0;
 
@@ -71,8 +71,15 @@ impl Start {
             })
             .detach();
         }
-        let hills = cx.new(|cx| Living::new(Kind::Hills, SIZE.0 - 24., 104., cx));
+        let (wide, k) = (hub.read(cx).menu().0, hub.read(cx).zoom(&Panel::Start));
+        let hills = cx.new(|cx| Living::new(Kind::Hills, wide - 24. * k, 104. * k, cx));
         Self { hub, input, hills, question: 0, picked: None, choices: None, power: false, sure: None, scroll: ScrollHandle::new(), born: std::time::Instant::now() }
+    }
+
+    /// Programs beside each other. A wider menu shows more of them.
+    fn columns(&self, cx: &App) -> usize {
+        let hub = self.hub.read(cx);
+        ((hub.menu().0 / hub.zoom(&Panel::Start) - PAD * 2.) / 100.).round().max(3.) as usize
     }
 
     fn query(&self, cx: &App) -> String {
@@ -94,9 +101,11 @@ impl Start {
     fn content(&self, cx: &App) -> (Vec<Entry>, Vec<Line>) {
         let hub = self.hub.read(cx);
         let query = self.query(cx);
+        let columns = self.columns(cx);
         let (mut entries, mut lines) = (vec![], vec![]);
         if query.is_empty() {
-            let mut section = |name, add: Vec<Entry>, columns: usize| {
+            let mut section = |name, add: Vec<Entry>, grid: bool| {
+                let columns = if grid { columns } else { 2 };
                 if add.is_empty() {
                     return;
                 }
@@ -105,12 +114,12 @@ impl Start {
                 entries.extend(add);
                 lines.extend((from..to).step_by(columns).map(|i| {
                     let part = i..(i + columns).min(to);
-                    if columns == COLUMNS { Line::Grid(part) } else { Line::Pairs(part) }
+                    if grid { Line::Grid(part) } else { Line::Pairs(part) }
                 }));
             };
-            section("Pinned", hub.keep.pins.iter().flatten().cloned().map(Entry::App).collect(), COLUMNS);
-            section("Recent", hub.recent.iter().cloned().map(Entry::File).collect(), 2);
-            section("All programs", hub.apps.iter().cloned().map(|a| Entry::App(a.into())).collect(), COLUMNS);
+            section("Pinned", hub.keep.pins.iter().flatten().cloned().map(Entry::App).collect(), true);
+            section("Recent", hub.recent.iter().cloned().map(Entry::File).collect(), false);
+            section("All programs", hub.apps.iter().cloned().map(|a| Entry::App(a.into())).collect(), true);
             return (entries, lines);
         }
         let pins = hub.keep.pins.iter().flatten().filter(|p| !hub.apps.iter().any(|a| a.id.eq_ignore_ascii_case(&p.id))).cloned();
@@ -151,6 +160,7 @@ impl Start {
             _ => return,
         };
         cx.stop_propagation();
+        let columns = self.columns(cx);
         let (entries, lines) = self.content(cx);
         let range = |l: &Line| match l {
             Line::Title(_) => None,
@@ -158,7 +168,7 @@ impl Start {
             Line::One(i) => Some(*i..*i + 1),
         };
         // Where each line of entries stands among all lines, and how many columns it has.
-        let rows: Vec<(usize, Range<usize>, usize)> = lines.iter().enumerate().filter_map(|(at, l)| Some((at, range(l)?, match l { Line::Grid(_) => COLUMNS, Line::Pairs(_) => 2, _ => 1 }))).collect();
+        let rows: Vec<(usize, Range<usize>, usize)> = lines.iter().enumerate().filter_map(|(at, l)| Some((at, range(l)?, match l { Line::Grid(_) => columns, Line::Pairs(_) => 2, _ => 1 }))).collect();
         let Some(row) = self.picked.and_then(|p| rows.iter().position(|r| r.1.contains(&p))) else {
             self.picked = (!entries.is_empty()).then_some(0);
             return cx.notify();
@@ -224,9 +234,10 @@ impl Start {
         match line {
             Line::Title(t) => title(*t).pt(px(12.)).pb(px(6.)).px(px(6.)).into_any_element(),
             Line::Grid(r) => {
+                let columns = self.columns(cx);
                 let cells = r.clone().map(|i| {
                     let label = div().w_full().px(px(4.)).truncate().text_center().text_size(pt(12.)).text_color(ink(0.86)).child(name(&entries[i]));
-                    self.entry(i, &entries[i], cx).w(relative(1. / COLUMNS as f32)).h(px(86.)).flex_col().justify_center().gap(px(8.)).child(self.picture(&entries[i], ICON, cx)).child(label)
+                    self.entry(i, &entries[i], cx).w(relative(1. / columns as f32)).h(px(86.)).flex_col().justify_center().gap(px(8.)).child(self.picture(&entries[i], ICON, cx)).child(label)
                 });
                 div().flex().children(cells.collect::<Vec<_>>()).into_any_element()
             }
@@ -316,8 +327,6 @@ impl Start {
     }
 }
 
-const COLUMNS: usize = 6;
-
 fn name(e: &Entry) -> String {
     match e {
         Entry::App(p) => p.name.clone(),
@@ -328,6 +337,7 @@ fn name(e: &Entry) -> String {
 
 impl Render for Start {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _zoom = zoom(self.hub.read(cx).zoom(&Panel::Start));
         let age = self.born.elapsed().as_secs_f32();
         let moving = age < 0.6;
         if moving {

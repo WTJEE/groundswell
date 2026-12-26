@@ -1,8 +1,11 @@
 //! The bar.
 
+use super::fit::{Fit, Want};
 use super::flow::{Mark, Unfold};
 use super::*;
 use crate::hub::{Group, Hub, Panel};
+use crate::keep::Look;
+use crate::looks::{Element as Part, Knob};
 use crate::sys::{audio, desk::Screen, media};
 use crate::sys::tray;
 use std::collections::HashMap;
@@ -29,17 +32,33 @@ impl Bar {
         .detach();
         Self { hub, deck }
     }
+
+    /// The same bar gets another place.
+    pub fn refit(&self, screen: Screen, cx: &mut Context<Self>) {
+        self.deck.update(cx, |d, cx| {
+            (d.wide, d.least) = room(&screen);
+            d.screen = screen;
+            cx.notify();
+        });
+        cx.notify();
+    }
+}
+
+/// Width of a bar on this screen, and the height it has in any case, in points.
+fn room(s: &Screen) -> (f32, f32) {
+    ((s.all[2] - s.all[0]) as f32 / s.scale, (s.all[3] - s.top - s.more) as f32 / s.scale)
 }
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
-        let (waves, tide) = (hub.keep.look.waves > 0, hub.tide.clone());
-        // In the stage the bar is a part of a larger window.
-        let (w, h) = self.deck.read(cx).size;
+        let (waves, tide, editing) = (hub.keep.look.waves > 0, hub.tide.clone(), hub.editing());
+        // In the stage the bar is a part of a larger window, and an edited one has room to grow.
+        let deck = self.deck.read(cx);
+        let (w, h, changing) = (deck.wide, deck.high(), deck.changing);
         let scale = window.scale_factor();
         let wave = waves.then(|| {
-            let (wave, old) = tide.update(cx, |t, _| t.show(w, h, scale));
+            let (wave, old) = tide.update(cx, |t, _| t.show(w, h, scale, changing));
             old.into_iter().for_each(|p| cx.drop_image(p, None));
             wave
         });
@@ -47,7 +66,9 @@ impl Render for Bar {
             .size_full()
             .relative()
             .font_family("Inter")
-            .children(wave.map(|p| picture(p, 0.).absolute().inset_0()))
+            // Above the bar there is nothing while it is edited, so a click there ends that.
+            .when(editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| close(&this.hub, cx))))
+            .children(wave.map(|p| picture(p, 0.).absolute().left_0().bottom_0().w_full().h(px(h))))
             .child(AnyView::from(self.deck.clone()).cached(StyleRefinement::default().absolute().inset_0().size_full()))
     }
 }
@@ -56,7 +77,13 @@ impl Render for Bar {
 struct Deck {
     hub: Entity<Hub>,
     screen: Screen,
-    size: (f32, f32),
+    wide: f32,
+    /// The bar is at least this high, because that much is kept free on this screen anyway.
+    least: f32,
+    /// How it looks now, on the way to how it should look.
+    look: Look,
+    changing: bool,
+    fit: Fit,
     /// The program below the pointer. The number tells later timers whether they still matter.
     over: Option<String>,
     turn: usize,
@@ -106,9 +133,10 @@ impl Move {
 impl Deck {
     fn new(hub: Entity<Hub>, screen: Screen, cx: &mut Context<Self>) -> Self {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
-        let size = ((screen.all[2] - screen.all[0]) as f32 / screen.scale, (screen.all[3] - screen.top) as f32 / screen.scale);
-        let unfold = Unfold::new(hub.read(cx).keep.look.tray);
-        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default() }
+        let (wide, least) = room(&screen);
+        let look = hub.read(cx).keep.look;
+        let unfold = Unfold::new(look.tray);
+        Self { hub, screen, wide, least, look, changing: false, fit: Fit::default(), over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
@@ -195,20 +223,81 @@ impl Deck {
         }
     }
 
+    fn high(&self) -> f32 {
+        self.look.high().max(self.least)
+    }
+
     /// Height of what stands on the bar.
     fn inner(&self) -> f32 {
-        self.size.1 - if self.size.1 >= 46.0 { 8.0 } else { 6.0 }
+        self.look.inner()
+    }
+
+    /// While the bar is edited, a click on a part of it chooses that part and the wheel changes its size.
+    fn part(&self, part: Part, body: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let hub = self.hub.read(cx);
+        if !hub.editing() {
+            return body.into_any_element();
+        }
+        let (picked, pointed, unit) = (hub.picked == part, hub.pointed == Some(part), self.look.unit());
+        let first = part.about().2[0];
+        let round = self.look.corner(self.inner());
+        let line = if picked { blue() } else { ink(if pointed { 0.55 } else { 0. }) };
+        // The mark of what is chosen steps back while the pointer is over something else.
+        let named = pointed || picked && hub.pointed.is_none();
+        let name = || {
+            let value = div().text_color(blue()).child(first.say(hub.keep.look.get(first)));
+            let label = div().flex_none().h(px(26.)).px(px(10.)).flex().items_center().gap(px(7.)).rounded(px(9.)).bg(ground()).border_1().border_color(ink(0.16)).whitespace_nowrap().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(part.name()).child(value);
+            let row = div().absolute().left_0().right_0().bottom(px(self.inner() + 7.)).flex();
+            // At the ends of the bar the label stays on the screen.
+            match part {
+                Part::Start => row.justify_start(),
+                Part::Clock => row.justify_end(),
+                _ => row.justify_center(),
+            }
+            .child(label)
+        };
+        let cover = div()
+            .id(("part", part as usize))
+            .absolute()
+            .top(px(-2.))
+            .bottom(px(-2.))
+            .left(px(-2.))
+            .right(px(-2.))
+            .rounded(px((round + 2.).min(self.inner() / 2. + 2.)))
+            .border_2()
+            .border_color(line)
+            .when(picked, |d| d.bg(blue().opacity(0.10)))
+            .occlude()
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hub.update(cx, |h, cx| h.point(part, *on, cx))))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.hub.update(cx, |h, cx| h.pick(part, cx));
+            }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                this.wheel(first, e, cx);
+            }));
+        div().relative().flex_none().flex().items_center().h(px(self.inner())).rounded(px(round * unit.min(1.))).child(body).child(cover).when(named, |d| d.child(name())).into_any_element()
+    }
+
+    fn wheel(&mut self, k: Knob, e: &ScrollEvent, cx: &mut Context<Self>) {
+        let up = f32::from(e.delta.pixel_delta(px(20.)).y);
+        if up != 0. {
+            self.hub.update(cx, |h, cx| h.nudge(k, up.signum(), cx));
+        }
     }
 
     /// Something that stands on the bar.
     fn pill(&self) -> Div {
         let h = self.inner();
-        div().h(px(h)).flex().flex_none().items_center().rounded(px(h / 2.0)).bg(ground().opacity(0.97)).border_1().border_color(ink(0.09)).occlude()
+        div().h(px(h)).flex().flex_none().items_center().rounded(px(self.look.corner(h))).bg(ground().opacity(0.97)).border_1().border_color(ink(0.09)).occlude()
     }
 
     fn program(&self, g: Group, picture: Option<crate::hub::Pair>, wide: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let h = self.inner() - 2.0;
-        let side = self.hub.read(cx).keep.look.icon();
+        let (side, unit) = (self.fit.icon, self.look.unit());
         let (size, up, line) = self.moves.get(&g.id).map_or((1.0, 0.0, 0.0), |m| (m.pose().0, m.pose().1, m.mark));
         let open = self.hub.read(cx).open.as_ref().is_some_and(|o| matches!(&o.panel, Panel::Menu(Some(id)) | Panel::Peek(id) if *id == g.id));
         let mark = (line > 0.5).then_some((line, if g.front { blue() } else { ink(0.55) }));
@@ -223,7 +312,7 @@ impl Deck {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(10.))
+            .rounded(px(self.look.corner(h - 2.0).min(10. * unit)))
             .cursor_pointer()
             .when(g.front || open, |s| s.bg(ink(0.10)))
             .hover(|s| s.bg(ink(0.13)))
@@ -233,7 +322,8 @@ impl Deck {
                     // On whole pixels, or the icon turns soft.
                     let k = window.scale_factor();
                     let snap = |v: Pixels| px((f32::from(v) * k).round() / k);
-                    if size == 1.0 && up == 0.0 {
+                    let made = p.0.size(0).width.0 as f32;
+                    if size == 1.0 && up == 0.0 && (made - f32::from(b.size.width) * k).abs() < 1.0 {
                         let b = Bounds::new(point(snap(b.origin.x), snap(b.origin.y)), b.size);
                         _ = window.paint_image(b, b, Corners::default(), p.0, 0, false);
                     } else {
@@ -244,9 +334,9 @@ impl Deck {
                 })
                 .size(px(side))
                 .into_any_element(),
-                None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(pt(12.)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
+                None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(px(side * 0.5)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
             })
-            .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w) / 2.0)).w(px(w)).h(px(2.5)).rounded_full().bg(colour)))
+            .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w * unit) / 2.0)).w(px(w * unit)).h(px(2.5 * unit)).rounded_full().bg(colour)))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.press(&a, e.modifiers().shift, e.position().x, cx)))
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, e: &MouseDownEvent, _, cx| this.press(&b, true, e.position.x, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -258,13 +348,13 @@ impl Deck {
 }
 
 /// How busy the processor was, as a line.
-fn curve(load: Vec<f32>) -> impl IntoElement {
+fn curve(load: Vec<f32>, size: f32) -> impl IntoElement {
     canvas(|_, _, _| (), move |b, _, window, _| {
         if load.len() < 2 {
             return;
         }
         let at = |i: usize| point(b.left() + b.size.width * (i as f32 / (load.len() - 1) as f32), b.bottom() - px(1.) - (b.size.height - px(2.)) * load[i].clamp(0.0, 1.0));
-        let mut line = PathBuilder::stroke(px(1.5));
+        let mut line = PathBuilder::stroke(px(1.5 * size));
         line.move_to(at(0));
         for i in 1..load.len() {
             let (p, q) = (at(i - 1), at(i));
@@ -275,17 +365,17 @@ fn curve(load: Vec<f32>) -> impl IntoElement {
             window.paint_path(p, blue());
         }
     })
-    .w(px(46.))
-    .h(px(16.))
+    .w(px(46. * size))
+    .h(px(16. * size))
 }
 
 /// A ring that is full at 1.
-fn ring(part: f32, colour: Hsla) -> impl IntoElement {
+fn ring(part: f32, colour: Hsla, size: f32) -> impl IntoElement {
     canvas(|_, _, _| (), move |b, _, window, _| {
-        let (r, mid) = (b.size.width / 2.0 - px(1.5), b.center());
+        let (r, mid) = (b.size.width / 2.0 - px(1.5 * size), b.center());
         let mut arc = |from: f32, to: f32, colour: Hsla| {
             let at = |t: f32| point(mid.x + r * (t * std::f32::consts::TAU).sin(), mid.y - r * (t * std::f32::consts::TAU).cos());
-            let mut p = PathBuilder::stroke(px(2.5));
+            let mut p = PathBuilder::stroke(px(2.5 * size));
             p.move_to(at(from));
             for i in 1..=36 {
                 p.line_to(at(from + (to - from) * i as f32 / 36.0));
@@ -297,11 +387,11 @@ fn ring(part: f32, colour: Hsla) -> impl IntoElement {
         arc(0.0, 1.0, ink(0.14));
         arc(0.0, part.clamp(0.02, 1.0), colour);
     })
-    .size(px(17.))
+    .size(px(17. * size))
 }
 
-fn words(text: impl Into<SharedString>) -> Div {
-    div().text_size(pt(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).whitespace_nowrap().child(text.into())
+fn words(text: impl Into<SharedString>, size: f32) -> Div {
+    div().text_size(px(size)).line_height(relative(1.3)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).whitespace_nowrap().child(text.into())
 }
 
 pub fn volume_icon(s: &audio::Sound) -> &'static str {
@@ -312,14 +402,15 @@ impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (run, running) = self.mark.step();
         let (shown, unfolding) = self.unfold.step(self.hub.read(cx).keep.look.tray);
+        let dt = self.drawn.elapsed().as_secs_f32().min(0.017);
+        self.drawn = Instant::now();
         let hub = self.hub.read(cx);
-        let (w, h) = self.size;
-        let inner = self.inner();
-        let look = hub.keep.look;
-        let glyph = (h * 0.36).round();
-        let roomy = w >= 1500.0;
+        self.changing = self.look.follow(&hub.keep.look, dt);
+        let look = self.look;
+        let editing = hub.editing();
+        let (inner, unit) = (self.inner(), look.unit());
         let open = |p: &Panel| hub.open.as_ref().is_some_and(|o| o.panel == *p && o.monitor == self.screen.monitor);
-        let part = |id: &'static str, on: bool| div().id(id).h(px(inner - 6.0)).px(px(9.)).flex().items_center().gap(px(8.)).rounded_full().cursor_pointer().when(on, |s| s.bg(ink(0.12))).hover(|s| s.bg(ink(0.10))).active(|s| s.bg(ink(0.16)));
+        let part = |id: &'static str, on: bool| div().id(id).h(px(inner - 6.0)).px(px(9. * unit)).flex().flex_none().items_center().gap(px(8. * unit)).rounded(px(look.corner(inner - 6.0))).cursor_pointer().when(on, |s| s.bg(ink(0.12))).hover(|s| s.bg(ink(0.10))).active(|s| s.bg(ink(0.16)));
 
         let begin = self.pill().px(px(2.)).child(
             div()
@@ -328,12 +419,12 @@ impl Render for Deck {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .rounded(px(look.corner(inner - 6.0)))
                 .cursor_pointer()
                 .when(open(&Panel::Start), |s| s.bg(blue().opacity(0.22)))
                 .hover(|s| s.bg(blue().opacity(0.22)))
                 .active(|s| s.bg(blue().opacity(0.32)))
-                .child(Mark::draw(run, glyph + 4.))
+                .child(Mark::draw(run, look.start()))
                 .on_hover(cx.listener(|this, on: &bool, _, cx| {
                     if *on {
                         this.mark.stir();
@@ -348,15 +439,16 @@ impl Render for Deck {
 
         let s = hub.stats.clone();
         let tight = |v: f32| if v > 0.9 { rgb(0xF2B45A).into() } else { blue() };
-        let load = self.pill().px(px(3.)).child(
+        let (load_text, load_unit) = (look.load_text(), look.load() / 17.);
+        let load = |curved: bool| self.pill().px(px(3.)).child(
             part("load", false)
-                .gap(px(9.))
-                .child(icon("chip", glyph, ink(SOFT)))
-                .child(words(format!("{:.0}%", s.cpu * 100.0)).w(pt(33.)))
-                .when(roomy, |d| d.child(curve(hub.load.iter().copied().collect())))
-                .child(div().w(px(1.)).h(px(14.)).bg(ink(0.12)))
-                .child(ring(s.memory, tight(s.memory)))
-                .child(words(format!("{:.0} GB", s.memory_used)))
+                .gap(px(9. * unit))
+                .child(icon("chip", look.load(), ink(SOFT)))
+                .child(words(format!("{:.0}%", s.cpu * 100.0), load_text).w(px(load_text * 2.64)))
+                .when(curved, |d| d.child(curve(hub.load.iter().copied().collect(), load_unit)))
+                .child(div().w(px(1.)).h(px(14. * unit)).bg(ink(0.12)))
+                .child(ring(s.memory, tight(s.memory), load_unit))
+                .child(words(format!("{:.0} GB", s.memory_used), load_text))
                 .on_click(cx.listener(|this, _, _, cx| {
                     close(&this.hub, cx);
                     this.hub.read(cx).launch("taskmgr", false);
@@ -365,50 +457,51 @@ impl Render for Deck {
 
         let groups = hub.groups();
         let pictures: Vec<_> = groups.iter().map(|g| hub.icon(&g.id, g.open.as_deref())).collect();
-        // Many programs move closer together before any of them disappears.
-        let wide = ((w - if roomy { 1080.0 } else { 760.0 }) / groups.len().max(1) as f32).clamp(look.icon() + 6.0, look.icon() + 17.0);
 
-        let song = hub.media.clone().filter(|_| roomy && look.song).map(|m| {
+        // Who edits the bar wants to see the song on it, even while nothing plays.
+        let example = || media::Media { title: "Title of a song".into(), artist: String::new(), cover: None, playing: false, position: 30., length: 90., at: Instant::now() };
+        let playing = hub.media.clone().or_else(|| editing.then(example)).filter(|_| look.song);
+        let title = playing.as_ref().map(|m| m.title.clone()).unwrap_or_default();
+        let song = |longest: f32| playing.clone().map(|m| {
             let length = m.length.max(1.0);
             let done = (m.now() / length) as f32;
+            let press = inner - 8.0;
             self.pill()
-                .pl(px(5.))
-                .pr(px(5.))
-                .gap(px(4.))
+                .pl(px(5. * unit))
+                .pr(px(5. * unit))
+                .gap(px(4. * unit))
                 .relative()
                 .overflow_hidden()
                 .child(
                     part("song", false)
                         .pl(px(0.))
                         .child(match hub.cover.clone() {
-                            Some(p) => picture(p, inner).size(px(inner - 10.)).into_any_element(),
-                            None => div().size(px(inner - 10.)).flex().items_center().justify_center().child(icon("songs", 15., blue())).into_any_element(),
+                            Some(p) => picture(p, look.corner(look.cover())).size(px(look.cover())).into_any_element(),
+                            None => div().size(px(look.cover())).flex().items_center().justify_center().child(icon("songs", look.cover() * 0.5, blue())).into_any_element(),
                         })
                         // A new title comes up from below.
-                        .child(words(m.title.clone()).relative().max_w(px(150.)).overflow_hidden().text_ellipsis().with_animation(ElementId::Name(format!("title {}", m.title).into()), Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| d.opacity(t).top(px(9. * (1. - t)))))
+                        .child(words(m.title.clone(), look.song_text()).relative().max_w(px(longest)).overflow_hidden().text_ellipsis().with_animation(ElementId::Name(format!("title {}", m.title).into()), Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| d.opacity(t).top(px(9. * (1. - t)))))
                         .on_hover(cx.listener(|this, on: &bool, window, cx| this.hover(song::KEY.into(), *on, window.mouse_position().x, cx)))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx))),
                 )
-                .child(button("play", if m.playing { "pause" } else { "play" }, inner - 8.0).on_click(cx.listener(|this, _, _, cx| _ = this.hub.read(cx).player.send(media::Do::Toggle))))
-                .child(button("next", "next", inner - 8.0).on_click(cx.listener(|this, _, _, cx| _ = this.hub.read(cx).player.send(media::Do::Next))))
-                .child(div().absolute().left(px(14.)).right(px(14.)).bottom(px(0.)).h(px(1.5)).child(div().h_full().w(relative(done)).rounded_full().bg(blue())))
+                .child(button("play", if m.playing { "pause" } else { "play" }, press).on_click(cx.listener(|this, _, _, cx| _ = this.hub.read(cx).player.send(media::Do::Toggle))))
+                .child(button("next", "next", press).on_click(cx.listener(|this, _, _, cx| _ = this.hub.read(cx).player.send(media::Do::Next))))
+                .child(div().absolute().left(px(14. * unit)).right(px(14. * unit)).bottom(px(0.)).h(px(1.5 * unit)).child(div().h_full().w(relative(done)).rounded_full().bg(blue())))
         });
 
         let message = if let Some(c) = hub.colour {
-            Some((div().size(px(15.)).rounded(px(5.)).border_1().border_color(ink(0.3)).bg(rgb(u32::from_be_bytes([0, c[0], c[1], c[2]]))).into_any_element(), format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])))
+            Some((div().size(px(15. * unit)).rounded(px(5. * unit)).border_1().border_color(ink(0.3)).bg(rgb(u32::from_be_bytes([0, c[0], c[1], c[2]]))).into_any_element(), format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])))
         } else if let Some((symbol, text, _)) = &hub.notice {
-            Some((icon(symbol, 16., blue()).into_any_element(), text.clone()))
+            Some((icon(symbol, 16. * unit, blue()).into_any_element(), text.clone()))
         } else {
-            hub.timer.as_ref().map(|t| (icon("clock", 16., blue()).into_any_element(), crate::day::short(t.left().ceil())))
+            hub.timer.as_ref().map(|t| (icon("clock", 16. * unit, blue()).into_any_element(), crate::day::short(t.left().ceil())))
         };
-        let message = message.map(|(symbol, text)| {
-            self.pill().border_color(blue().opacity(0.45)).px(px(3.)).child(part("message", false).child(symbol).child(words(text).max_w(px(220.)).overflow_hidden().text_ellipsis()).on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx))))
-        });
+        let message_text = message.as_ref().map(|m| m.1.clone());
 
         let state = part("state", open(&Panel::Quick))
-            .child(icon(if s.network.as_ref().is_some_and(|n| n.1) { "wifi" } else { "cable" }, glyph, ink(if s.network.is_some() { 0.86 } else { 0.35 })))
-            .child(icon(volume_icon(&hub.sound), glyph, ink(0.86)))
-            .children(s.battery.map(|b| words(format!("{:.0}%", b.0 * 100.0))))
+            .child(icon(if s.network.as_ref().is_some_and(|n| n.1) { "wifi" } else { "cable" }, look.status(), ink(if s.network.is_some() { 0.86 } else { 0.35 })))
+            .child(icon(volume_icon(&hub.sound), look.status(), ink(0.86)))
+            .children(s.battery.filter(|_| look.battery).map(|b| words(format!("{:.0}%", b.0 * 100.0), look.status_text())))
             .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.toggle(Panel::Quick, e.position().x, cx)))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
                 let up = f32::from(e.delta.pixel_delta(px(20.)).y);
@@ -420,9 +513,11 @@ impl Render for Deck {
             }));
         let c = hub.clock;
         let day = crate::day::DAYS[crate::day::weekday(hub.today())];
+        let date = format!("{} {}", &day[..3], c[2]);
+        let time = if look.seconds { format!("{:02}:{:02}:{:02}", c[3], c[4], c[5]) } else { format!("{:02}:{:02}", c[3], c[4]) };
         let clock = part("clock", open(&Panel::Day))
-            .child(div().text_size(pt(12.5)).text_color(ink(SOFT)).whitespace_nowrap().child(format!("{} {}", &day[..3], c[2])))
-            .child(words(format!("{:02}:{:02}", c[3], c[4])))
+            .children(look.date.then(|| words(date.clone(), look.date_text()).font_weight(FontWeight::NORMAL).text_color(ink(SOFT))))
+            .child(words(time.clone(), look.clock()))
             .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx)));
         // Unfolds the icons of what runs in the background, right here on the bar.
         let unfolded = look.tray;
@@ -431,25 +526,69 @@ impl Render for Deck {
             close(&this.hub, cx);
             this.hub.update(cx, |h, cx| h.set_look(|l| l.tray = !unfolded, cx));
         }));
-        let arrow = (!hub.tray.is_empty()).then_some(arrow);
-        let small: Vec<_> = hub.tray.iter().filter(|_| shown > 0.0).cloned().collect();
-        let (many, each) = (small.len(), inner - 9.);
+        let arrow = (!hub.tray.is_empty() && look.arrow).then_some(arrow);
+        // A cell for each small icon, never higher than what it stands on.
+        let cell = (look.small() + 13. * unit).min(inner - 4.);
+        let each = cell + 1.;
+
+        // What there is room for.
+        let measure = |text: &str, size: f32, weight: FontWeight| {
+            // As wide as it gets, so that nothing moves with every second.
+            let text: SharedString = text.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>().into();
+            let run = TextRun { len: text.len(), font: Font { weight, ..font("Inter") }, color: white(), background_color: None, underline: None, strikethrough: None };
+            f32::from(window.text_system().shape_line(text, px(size), &[run], None).width).ceil() + 1.
+        };
+        let (bold, normal, gap) = (FontWeight::SEMIBOLD, FontWeight::NORMAL, 8. * unit);
+        let pads = 18. * unit;
+        let words_min = 3.5 * look.song_text();
+        let battery = s.battery.filter(|_| look.battery).map_or(0., |b| gap + measure(&format!("{:.0}%", b.0 * 100.), look.status_text(), bold));
+        let dated = if look.date { gap + measure(&date, look.date_text(), normal) } else { 0. };
+        let folder = if arrow.is_some() { inner - 7. } else { 0. };
+        let want = Want {
+            wide: self.wide - 16.,
+            gap: 8.,
+            start: inner,
+            load: look.load.then(|| 8. + pads + look.load() + load_text * 2.64 + 1. + 17. * load_unit + measure(&format!("{:.0} GB", s.memory_used), load_text, bold) + 36. * unit),
+            curve: 46. * load_unit + 9. * unit,
+            programs: groups.len(),
+            icon: look.icon(),
+            space: look.space(),
+            edge: 10. * unit + 2.,
+            seam: 2. * unit,
+            song: playing.as_ref().map(|_| 2. + 10. * unit + pads / 2. + look.cover() + gap + 2. * (inner - 8.) + 8. * unit),
+            title: (measure(&title, look.song_text(), bold).min(look.title()), words_min),
+            message: message_text.as_ref().map(|t| (8. + pads + 16. * unit + gap, measure(t, 13.75 * unit, bold).min(220. * unit))),
+            small: (if shown > 0. { hub.tray.len() } else { 0 }, each),
+            right: 8. + folder + 2. * pads + 2. * look.status() + gap + battery + dated + measure(&time, look.clock(), bold) + 2.,
+            middle: !look.left,
+        };
+        let fit = want.fit();
+        let crowded: Vec<Part> = [(Part::Load, look.load && !fit.load), (Part::Song, playing.is_some() && !fit.song), (Part::Tray, fit.small < want.small.0)].into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        let news = editing && crowded != hub.crowded;
+        let message = message.map(|(symbol, text)| {
+            self.pill().border_color(blue().opacity(0.45)).px(px(3.)).child(part("message", false).child(symbol).when(fit.words > 0., |d| d.child(words(text, 13.75 * unit).max_w(px(fit.words)).overflow_hidden().text_ellipsis())).on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx))))
+        });
+        let song = if fit.song { song(fit.title) } else { None };
+        let load = fit.load.then(|| load(fit.curve));
+
+        let many = if shown > 0. { fit.small } else { 0 };
+        let small: Vec<_> = hub.tray.iter().take(many).cloned().collect();
         let small = small.into_iter().enumerate().map(|(i, (item, picture))| {
             let there = Unfold::icon(shown, i, many);
             let (key, target) = (item.key.clone(), item.target);
             div()
                 .id(SharedString::from(item.key))
-                .size(px(inner - 10.))
+                .size(px(cell))
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.))
+                .rounded(px(look.corner(cell).min(9. * unit)))
                 .cursor_pointer()
                 .hover(|s| s.bg(ink(0.11)))
                 .active(|s| s.bg(ink(0.17)))
                 .opacity(there)
-                .child(super::picture(picture, 0.).size(px(glyph * (0.55 + 0.45 * there))))
+                .child(super::picture(picture, 0.).size(px(look.small() * (0.55 + 0.45 * there))))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     this.turn += 1;
                     close(&this.hub, cx);
@@ -471,11 +610,17 @@ impl Render for Deck {
             div().relative().flex_none().h_full().w(px(Unfold::width(shown, each * many as f32))).overflow_hidden().child(row).children(unfolding.then(|| Unfold::dust(shown, many, each)))
         });
 
+        if news {
+            let hub = self.hub.downgrade();
+            cx.defer(move |cx| _ = hub.update(cx, |h, cx| {
+                h.crowded = crowded;
+                cx.notify();
+            }));
+        }
+
         // Icons on their way.
-        let dt = self.drawn.elapsed().as_secs_f32().min(0.017);
-        self.drawn = Instant::now();
         self.moves.retain(|id, _| groups.iter().any(|g| g.id == *id));
-        let mut more = running || unfolding;
+        let mut more = running || unfolding || self.changing;
         for g in &groups {
             let mark = match (g.windows.len(), g.front) {
                 (0, _) => 0.0,
@@ -489,22 +634,46 @@ impl Render for Deck {
             window.request_animation_frame();
         }
 
-        let programs = self.pill().px(px(5.)).gap(px(2.)).children(groups.into_iter().zip(pictures).map(|(g, p)| self.program(g, p, wide, cx)).collect::<Vec<_>>());
-        let side = |right: bool| div().flex_1().min_w_0().flex().items_center().gap(px(8.)).when(right, |d| d.justify_end());
+        self.fit = fit;
+        // Many programs move closer together before any of them disappears.
+        let wide = fit.icon + fit.space;
+        let full = want.edge + groups.len() as f32 * (wide + want.seam) - want.seam;
+        let programs = self.pill().px(px(5. * unit)).gap(px(2. * unit)).when(fit.programs + 1. < full, |d| d.w(px(fit.programs)).overflow_hidden()).children(groups.into_iter().zip(pictures).map(|(g, p)| self.program(g, p, wide, cx)).collect::<Vec<_>>());
+        let (begin, programs) = (self.part(Part::Start, begin, cx), self.part(Part::Programs, programs, cx));
+        let load = load.map(|l| self.part(Part::Load, l, cx));
+        let song = song.map(|s| self.part(Part::Song, s, cx));
+        // Edited, the arrow and its icons are one thing.
+        let (arrow, small) = if editing && (arrow.is_some() || small.is_some()) {
+            (Some(self.part(Part::Tray, div().h_full().flex().items_center().gap(px(1.)).children(arrow).children(small), cx)), None)
+        } else {
+            (arrow.map(IntoElement::into_any_element), small)
+        };
+        let (state, clock) = (self.part(Part::Status, state, cx), self.part(Part::Clock, clock, cx));
+        // Each side takes at least what is in it, so that programs leave the middle before they are covered.
+        let side = |right: bool| div().flex_1().flex().items_center().gap(px(8.)).when(right, |d| d.justify_end());
         div()
             .id("deck")
-            .size_full()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w_full()
+            .h(px(self.high()))
             .px(px(8.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 this.turn += 1;
+                if editing {
+                    // The bar itself is chosen like everything on it.
+                    cx.stop_propagation();
+                    return this.hub.update(cx, |h, cx| h.pick(Part::Bar, cx));
+                }
                 close(&this.hub, cx);
             }))
+            .when(editing, |d| d.on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| this.wheel(Knob::Bar, e, cx))))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| this.toggle(Panel::Menu(None), e.position.x, cx)))
             .map(|d| {
-                let load = look.load.then_some(load);
                 if look.left { d.child(begin).child(programs).children(load) } else { d.child(side(false).child(begin).children(load)).child(programs) }
             })
             .child(side(true).children(message).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
