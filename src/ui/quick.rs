@@ -41,7 +41,8 @@ pub struct Quick {
 pub fn grip<V: 'static>(held: &Rc<Cell<bool>>, view: &Entity<V>, f: impl Fn(&mut V, f32, bool, &mut Context<V>) + 'static) -> Canvas<Hitbox> {
     let (held, view, f) = (held.clone(), view.clone(), Rc::new(f));
     canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        // At both ends half of the thumb stands out, and it can be held there, too.
+        |b, window, _| window.insert_hitbox(Bounds::new(b.origin - point(px(9.), px(0.)), b.size + size(px(18.), px(0.))), HitboxBehavior::Normal),
         move |bounds, hitbox, window, _| {
             let tell = Rc::new(move |x: Pixels, done: bool, cx: &mut App| {
                 let at = ((x - bounds.left()) / bounds.size.width).clamp(0., 1.);
