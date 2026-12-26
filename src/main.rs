@@ -67,7 +67,21 @@ fn main() {
     desk::taskbar(true);
 }
 
+/// Wakes the driver of the graphics card while GPUI still looks at the fonts. Otherwise one
+/// waits for the other, and every window opens later.
+fn warm() {
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
+    std::thread::spawn(|| {
+        let mut device = None;
+        unsafe { _ = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None) };
+        // Until then GPUI has one of its own, and the driver stays.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        drop(device);
+    });
+}
+
 fn run(f: impl FnOnce(&mut App) + 'static) {
+    warm();
     gpui_platform::application().with_assets(ui::icons::Icons).run(|cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(INTER.iter().map(|f| (*f).into()).collect()) {
             eprintln!("Inter could not be loaded, using the system font: {e}");
