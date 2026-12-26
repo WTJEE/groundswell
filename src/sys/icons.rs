@@ -44,8 +44,34 @@ pub fn start(tx: Tx, sizes: Sizes) -> mpsc::Sender<Want> {
 }
 
 pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
-    let full = unsafe {
+    unsafe { icon(SHCreateItemFromParsingName(wide(place).ptr(), None).ok()?, sizes) }
+}
+
+/// The icon of all files with this ending. No such file has to exist.
+pub fn of_kind(ext: &str, sizes: Sizes) -> Option<Icon> {
+    unsafe {
+        let id = SHSimpleIDListFromPath(wide(&format!("C:\\file.{ext}")).ptr());
+        let item = SHCreateItemFromIDList(id);
+        ILFree(Some(id));
+        icon(item.ok()?, sizes)
+    }
+}
+
+/// What a file looks like inside, not wider or higher than this. Many kinds have no such picture.
+pub fn thumbnail(place: &str, side: u32) -> Option<Pixels> {
+    unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(wide(place).ptr(), None).ok()?;
+        let bitmap = factory.GetImage(SIZE { cx: side as i32, cy: side as i32 }, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT).ok()?;
+        let picture = pixels(bitmap);
+        _ = DeleteObject(bitmap.into());
+        let mut p = picture?;
+        divide(&mut p);
+        Some(Pixels { w: p.width(), h: p.height(), bgra: Arc::new(p.into_raw()) })
+    }
+}
+
+unsafe fn icon(factory: IShellItemImageFactory, sizes: Sizes) -> Option<Icon> {
+    let full = unsafe {
         // Above this size Windows draws a frame around icons that are too small for it.
         let n = sizes.1.max(48) as i32;
         let bitmap = factory.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY).ok()?;
@@ -55,16 +81,20 @@ pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
     };
     let fit = |n: u32| {
         let mut p = imageops::resize(&full, n, n, imageops::FilterType::CatmullRom);
-        // The colours were multiplied by how solid they are, which GPUI does itself.
-        for p in p.pixels_mut() {
-            let a = p.0[3] as u32;
-            for c in &mut p.0[..3] {
-                *c = (*c as u32 * 255).checked_div(a).unwrap_or(0).min(255) as u8;
-            }
-        }
+        divide(&mut p);
         Pixels { w: n, h: n, bgra: Arc::new(p.into_raw()) }
     };
     Some(Icon { small: fit(sizes.0), big: fit(sizes.1) })
+}
+
+/// The colours were multiplied by how solid they are, which GPUI does itself.
+fn divide(p: &mut RgbaImage) {
+    for p in p.pixels_mut().filter(|p| p.0[3] < 255) {
+        let a = p.0[3] as u32;
+        for c in &mut p.0[..3] {
+            *c = (*c as u32 * 255).checked_div(a).unwrap_or(0).min(255) as u8;
+        }
+    }
 }
 
 /// Some programs only have a small icon, which Windows puts in the middle of a large empty one.

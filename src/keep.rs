@@ -97,9 +97,13 @@ impl Default for Keep {
     }
 }
 
+/// Where Groundswell and its programs keep their files.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Groundswell")))
+}
+
 fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Groundswell")))?;
-    Some(base.join("groundswell.json"))
+    Some(home()?.join("groundswell.json"))
 }
 
 impl Keep {

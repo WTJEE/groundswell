@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -120,13 +120,18 @@ impl Folder {
         String::from_utf8_lossy(self.leaf(i))
     }
 
+    fn os_name(&self, i: usize) -> &OsStr {
+        // SAFETY: the bytes came from an OsStr and were only cut where one began or ended.
+        unsafe { OsStr::from_encoded_bytes_unchecked(self.leaf(i)) }
+    }
+
     /// The folder a find is in, seen from the one that was searched.
     pub fn below(&self, i: usize) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.bytes(i)[..(self.items[i].leaf as usize).saturating_sub(1)])
     }
 
     pub fn path(&self, i: usize) -> PathBuf {
-        // SAFETY: the bytes came from an OsStr and were only cut where one began or ended.
+        // SAFETY: as in `os_name`.
         self.path.join(unsafe { OsStr::from_encoded_bytes_unchecked(self.bytes(i)) })
     }
 
@@ -139,10 +144,15 @@ impl Folder {
         (0..self.items.len()).find(|i| self.leaf(*i) == name)
     }
 
+    /// Whether the name begins with these letters, whatever their size and marks.
+    pub fn begins(&self, i: usize, typed: &Wanted, small: &mut Vec<u8>) -> bool {
+        bare(self.leaf(i), small);
+        small.starts_with(&typed.text)
+    }
+
     fn copy(&mut self, from: &Folder, i: usize, below: &OsStr) {
         let it = from.items[i];
-        // SAFETY: as in `path`.
-        self.push(below, unsafe { OsStr::from_encoded_bytes_unchecked(from.leaf(i)) }, it.flags, it.size, it.time);
+        self.push(below, from.os_name(i), it.flags, it.size, it.time);
     }
 }
 
@@ -307,16 +317,6 @@ pub struct Sort {
     pub down: bool,
 }
 
-impl Sort {
-    pub fn code(self) -> u8 {
-        self.by as u8 * 2 + self.down as u8
-    }
-
-    pub fn from_code(c: u8) -> Self {
-        Self { by: [By::Name, By::Date, By::Kind, By::Size][(c / 2).min(3) as usize], down: c % 2 == 1 }
-    }
-}
-
 /// The order in which to show what is in a folder. Folders come first.
 pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
     // The names, ready for comparing, for each part of the folder in one piece.
@@ -436,10 +436,37 @@ pub fn shown(f: &Folder, order: &[u32], hidden: bool, typed: &str) -> Vec<u32> {
     parts.concat()
 }
 
+/// How a folder is shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct How {
+    pub sort: Sort,
+    pub hidden: bool,
+    /// Only names with this in them.
+    pub typed: String,
+}
+
+/// The whole order of a folder, and the part of it that is shown.
+#[derive(Clone, Default)]
+pub struct Rows {
+    pub all: Arc<Vec<u32>>,
+    pub shown: Arc<Vec<u32>>,
+}
+
+pub fn arrange(f: &Folder, how: &How) -> Rows {
+    again(f, how, Arc::new(order(f, how.sort)))
+}
+
+/// As `arrange`, when the order is known already.
+pub fn again(f: &Folder, how: &How, all: Arc<Vec<u32>>) -> Rows {
+    let shown = shown(f, &all, how.hidden, &how.typed);
+    let shown = if shown.len() == all.len() { all.clone() } else { Arc::new(shown) };
+    Rows { all, shown }
+}
+
 /// What the reader of a folder says.
 pub enum News {
-    /// The folder so far, its order, and whether that is all.
-    Read(Arc<Folder>, Vec<u32>, bool),
+    /// The folder so far, what of it is shown and how, and whether that is all.
+    Read(Arc<Folder>, Rows, How, bool),
     Trouble(Trouble),
 }
 
@@ -456,11 +483,20 @@ impl Drop for Bell {
     }
 }
 
+/// Tells of changes in a folder.
+struct Watch(HANDLE);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe { _ = FindCloseChangeNotification(self.0) };
+    }
+}
+
 /// Reads a folder on a thread of its own and again whenever it changes, until it is dropped.
 pub struct Reader {
     stop: Arc<Bell>,
-    /// As `Sort::code`.
-    pub sort: Arc<AtomicU8>,
+    again: Arc<Bell>,
+    pub how: Arc<Mutex<How>>,
 }
 
 impl Drop for Reader {
@@ -470,12 +506,17 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    pub fn start(path: PathBuf, sort: Sort, tell: impl Fn(News) -> bool + Send + 'static) -> Option<Self> {
-        let stop = Arc::new(Bell(unsafe { CreateEventW(None, true, false, None) }.ok()?));
-        let sort = Arc::new(AtomicU8::new(sort.code()));
-        let (bell, how) = (stop.clone(), sort.clone());
-        thread("folder", move || follow(&path, &bell, &how, tell));
-        Some(Self { stop, sort })
+    pub fn start(path: PathBuf, how: How, tell: impl Fn(News) -> bool + Send + 'static) -> Option<Self> {
+        let bell = |stays| unsafe { CreateEventW(None, stays, false, None) }.ok().map(|h| Arc::new(Bell(h)));
+        let me = Self { stop: bell(true)?, again: bell(false)?, how: Arc::new(Mutex::new(how)) };
+        let (stop, again, how) = (me.stop.clone(), me.again.clone(), me.how.clone());
+        thread("folder", move || follow(&path, &stop, &again, &how, tell));
+        Some(me)
+    }
+
+    /// Looks at the folder once more, for drives that do not tell.
+    pub fn look_again(&self) {
+        unsafe { _ = SetEvent(self.again.0) };
     }
 }
 
@@ -485,26 +526,32 @@ fn is_fixed(path: &Path) -> bool {
     unsafe { GetDriveTypeW(wide(&root.to_string_lossy()).ptr()) == DRIVE_FIXED }
 }
 
-fn follow(path: &Path, stop: &Bell, sort: &AtomicU8, tell: impl Fn(News) -> bool) {
+/// Without a word from Windows, how often to look whether something came or went.
+const LOOK: Duration = Duration::from_secs(2);
+
+fn follow(path: &Path, stop: &Bell, again: &Bell, how: &Mutex<How>, tell: impl Fn(News) -> bool) {
     let stopped = |wait: Duration| unsafe { WaitForSingleObject(stop.0, wait.as_millis() as u32) == WAIT_OBJECT_0 };
-    let how = || Sort::from_code(sort.load(Relaxed));
+    let told = |f: Arc<Folder>, end| {
+        let how = how.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rows = arrange(&f, &how);
+        tell(News::Read(f, rows, how, end))
+    };
     // Watching begins before reading, so that no change gets lost between them.
     let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
-    let watch = || if is_fixed(path) { unsafe { FindFirstChangeNotificationW(wide(&long(path)).ptr(), false, what) }.ok().map(Bell) } else { None };
+    let watch = || if is_fixed(path) { unsafe { FindFirstChangeNotificationW(wide(&long(path)).ptr(), false, what) }.ok().map(Watch) } else { None };
+    let changed = || std::fs::metadata(path).ok().map(|m| m.last_write_time());
     let mut watched = watch();
+    let mut stamp = changed();
     let mut last: Option<Result<Arc<Folder>, Trouble>> = None;
-    let mut stamp = std::fs::metadata(path).ok().map(|m| m.last_write_time());
     loop {
         let begun = Instant::now();
         let mut next = Duration::ZERO;
         let first = last.is_none();
         let read = read(path, |so_far| {
             // Later parts are shown now and then only, because each one is a copy.
-            if first && begun.elapsed() >= next {
+            if first && so_far.items.len() > 400 && begun.elapsed() >= next {
                 next = (begun.elapsed() * 3).max(Duration::from_millis(250));
-                let f = so_far.clone();
-                let o = order(&f, how());
-                if !tell(News::Read(Arc::new(f), o, false)) {
+                if !told(Arc::new(so_far.clone()), false) {
                     return false;
                 }
             }
@@ -515,11 +562,11 @@ fn follow(path: &Path, stop: &Bell, sort: &AtomicU8, tell: impl Fn(News) -> bool
             return;
         }
         if last.as_ref() != Some(&read) {
-            let news = match &read {
-                Ok(f) => News::Read(f.clone(), order(f, how()), true),
-                Err(t) => News::Trouble(t.clone()),
+            let there = match &read {
+                Ok(f) => told(f.clone(), true),
+                Err(t) => tell(News::Trouble(t.clone())),
             };
-            if !tell(news) {
+            if !there {
                 return;
             }
         }
@@ -529,33 +576,35 @@ fn follow(path: &Path, stop: &Bell, sort: &AtomicU8, tell: impl Fn(News) -> bool
         if stopped((begun.elapsed() * 20).max(Duration::from_millis(if first { 30 } else { 250 }))) {
             return;
         }
-        match (&watched, gone) {
-            (Some(w), false) => unsafe {
-                if WaitForMultipleObjects(&[stop.0, w.0], false, u32::MAX) == WAIT_OBJECT_0 {
-                    return;
-                }
-                // Changes come in bunches.
-                if stopped(Duration::from_millis(50)) {
-                    return;
-                }
-                if FindNextChangeNotification(w.0).is_err() {
-                    watched = None;
-                }
-            },
-            // Without a word from Windows, the folder itself tells when something came or went.
-            _ => loop {
-                if stopped(Duration::from_secs(2)) {
-                    return;
-                }
-                let now = std::fs::metadata(path).ok().map(|m| m.last_write_time());
-                if now != stamp || gone && now.is_some() && !matches!(last, Some(Err(Trouble::Denied | Trouble::File))) {
-                    stamp = now;
-                    if gone {
-                        watched = watch();
+        loop {
+            let bells = [stop.0, again.0, watched.as_ref().map_or(stop.0, |w| w.0)];
+            let quiet = if watched.is_some() && !gone { u32::MAX } else { LOOK.as_millis() as u32 };
+            let rang = unsafe { WaitForMultipleObjects(&bells[..if watched.is_some() && !gone { 3 } else { 2 }], false, quiet) }.0;
+            match rang {
+                0 => return,
+                1 => break,
+                2 => {
+                    // Changes come in bunches.
+                    if stopped(Duration::from_millis(50)) {
+                        return;
+                    }
+                    if watched.as_ref().is_some_and(|w| unsafe { FindNextChangeNotification(w.0) }.is_err()) {
+                        watched = None;
                     }
                     break;
                 }
-            },
+                _ => {
+                    let now = changed();
+                    let back = gone && now.is_some() && !matches!(last, Some(Err(Trouble::Denied | Trouble::File)));
+                    if now != stamp || back {
+                        stamp = now;
+                        if back {
+                            watched = watch();
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -592,7 +641,7 @@ pub fn walk(root: &Path, stop: &AtomicBool, see: impl Fn(&OsStr, &Folder) + Sync
                     drop(all);
                     let found = read(&root.join(&below), |_| !stop.load(Relaxed)).unwrap_or_default();
                     see(below.as_os_str(), &found);
-                    let deeper = (0..found.items.len()).filter(|i| found.items[*i].is(DIR) && !found.items[*i].is(LINK)).map(|i| below.join(OsStr::new(&*unsafe_name(&found, i))));
+                    let deeper = (0..found.items.len()).filter(|i| found.items[*i].is(DIR) && !found.items[*i].is(LINK)).map(|i| below.join(found.os_name(i)));
                     all = list.lock().unwrap_or_else(|e| e.into_inner());
                     all.0.extend(deeper);
                     all.1 -= 1;
@@ -601,11 +650,6 @@ pub fn walk(root: &Path, stop: &AtomicBool, see: impl Fn(&OsStr, &Folder) + Sync
             });
         }
     });
-}
-
-fn unsafe_name(f: &Folder, i: usize) -> &OsStr {
-    // SAFETY: as in `Folder::path`.
-    unsafe { OsStr::from_encoded_bytes_unchecked(f.leaf(i)) }
 }
 
 /// More finds than this help nobody.

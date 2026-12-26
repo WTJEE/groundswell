@@ -33,7 +33,7 @@ pub fn start(args: &[&str]) {
 /// The process behind one of the words in `ALL`.
 pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
     match word {
-        "--files" => open("Files", "folder", size(px(1080.), px(680.)), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.first().cloned(), window, cx)).into()),
+        "--files" => open("Files", "folder", files::size(), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.first().cloned(), window, cx)).into()),
         "--tasks" => open("Tasks", "gauge", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| tasks::Tasks::new(window, cx)).into()),
         _ => open("Cleaner", "trash", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| clean::Clean::new(window, cx)).into()),
     }
