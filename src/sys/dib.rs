@@ -144,6 +144,7 @@ pub fn from_file(bytes: &[u8]) -> Option<Picture> {
 }
 
 impl Picture {
+    #[cfg(test)]
     pub fn new(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Self {
         Self { w, h, clear: false, px: (0..w * h).flat_map(|i| f(i % w, i / w)).collect() }
     }

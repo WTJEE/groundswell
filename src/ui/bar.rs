@@ -64,6 +64,8 @@ struct Deck {
     drawn: Instant,
     unfold: Unfold,
     mark: Mark,
+    /// The screenshot that is held down.
+    shot: shots::Hand,
 }
 
 /// Where the movements of an icon stand.
@@ -108,7 +110,7 @@ impl Deck {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
         let size = ((screen.all[2] - screen.all[0]) as f32 / screen.scale, (screen.all[3] - screen.top) as f32 / screen.scale);
         let unfold = Unfold::new(hub.read(cx).keep.look.tray);
-        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default() }
+        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default(), shot: Default::default() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
@@ -483,6 +485,7 @@ impl Render for Deck {
             window.request_animation_frame();
         }
 
+        let shot = shots::pill(self.pill().px(px(1.)), inner, self.screen.monitor, self.screen.all[0] as f32, self.screen.scale, &self.shot, &self.hub, cx);
         let programs = self.pill().px(px(5.)).gap(px(2.)).children(groups.into_iter().zip(pictures).map(|(g, p)| self.program(g, p, wide, cx)).collect::<Vec<_>>());
         let side = |right: bool| div().flex_1().min_w_0().flex().items_center().gap(px(8.)).when(right, |d| d.justify_end());
         div()
@@ -501,7 +504,7 @@ impl Render for Deck {
                 let load = look.load.then_some(load);
                 if look.left { d.child(begin).child(programs).children(load) } else { d.child(side(false).child(begin).children(load)).child(programs) }
             })
-            .child(side(true).children(message).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
+            .child(side(true).children(message).children(shot).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
     }
 }
 

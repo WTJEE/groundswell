@@ -29,6 +29,7 @@ impl Stage {
                     "start" => (Panel::Start, 0.),
                     "quick" => (Panel::Quick, 1130.),
                     "day" => (Panel::Day, W),
+                    "shots" => (Panel::Shots, 1300.),
                     "look" => (Panel::Look, 700.),
                     _ => return None,
                 };

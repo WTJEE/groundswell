@@ -11,6 +11,7 @@ pub mod files;
 pub mod icons;
 pub mod keys;
 pub mod media;
+pub mod shots;
 pub mod stats;
 pub mod tray;
 
@@ -30,6 +31,7 @@ pub enum Event {
     Tray(Vec<tray::Item>),
     Settings(desk::Settings),
     Copied(String),
+    Shots(shots::News),
     Files(u64, Vec<files::Hit>),
     /// The Windows key was pressed alone.
     Start,

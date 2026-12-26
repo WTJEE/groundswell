@@ -4,6 +4,7 @@ use crate::day;
 use crate::dust::{self, Tide};
 use crate::keep::{Keep, Look, Pin, Plan};
 use crate::sys::{self, Event, Pixels, Tx, apps, audio, desk, files, icons, keys, media, stats, tray};
+use crate::ui::shots::Shelf;
 use gpui::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,6 +23,8 @@ pub enum Panel {
     Peek(String),
     /// How the bar looks.
     Look,
+    /// The last pictures of the screen.
+    Shots,
 }
 
 /// A program on the bar with its open windows.
@@ -90,6 +93,8 @@ pub struct Hub {
     pub starts_with_windows: bool,
     /// What was copied, the latest first, and when. In memory only.
     pub clips: Vec<(String, Instant)>,
+    /// Pictures of the screen.
+    pub shots: Shelf,
     /// Year, month, day, hour, minute, second.
     pub clock: [u32; 6],
     pub timer: Option<Timer>,
@@ -145,6 +150,7 @@ impl Hub {
             awake: false,
             starts_with_windows: !demo && desk::starts_with_windows(),
             clips: vec![],
+            shots: Shelf::new(if demo { sys::shots::Ask::deaf() } else { sys::shots::start(tx.clone(), keep.shots, scale) }),
             clock: stats::clock(),
             timer: None,
             notice: None,
@@ -163,7 +169,7 @@ impl Hub {
         };
         hub.apply_look();
         if demo {
-            crate::demo::fill(&mut hub);
+            crate::demo::fill(&mut hub, cx);
         } else {
             if hub.keep.pins.is_none() {
                 hub.keep.pins = Some(apps::pinned().into_iter().map(Pin::from).collect());
@@ -173,7 +179,7 @@ impl Hub {
             apps::watch(tx.clone());
             apps::list(tx.clone());
             stats::start(tx.clone());
-            sys::clip::start(tx.clone());
+            sys::clip::start(tx.clone(), hub.shots.ask.clone());
             if !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst) || std::env::var_os("GROUNDSWELL_TRAY").is_some() {
                 tray::start(tx);
             }
@@ -331,6 +337,11 @@ impl Hub {
                 self.clips.insert(0, (text, Instant::now()));
                 self.clips.truncate(30);
             }
+            Event::Shots(n) => {
+                if let Some((icon, text)) = self.shots.hear(n, &self.keep.shots, cx) {
+                    self.say(icon, text, cx);
+                }
+            }
             Event::Files(n, f) => self.files = (n, f),
             Event::Start => {
                 let hub = cx.entity();
@@ -366,6 +377,7 @@ impl Hub {
             self.notice = None;
             news = true;
         }
+        news |= self.shots.second(cx);
         news |= self.media.as_ref().is_some_and(|m| m.playing);
         if news && !self.demo {
             let (today, now) = (self.today(), self.clock[3] * 60 + self.clock[4]);

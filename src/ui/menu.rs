@@ -19,7 +19,7 @@ pub struct Menu {
 
 pub fn size(hub: &Hub, target: &Option<String>) -> (f32, f32) {
     let (rows, lines) = match target {
-        None => (6, 2),
+        None => (7, 2),
         Some(id) => match hub.group(id).map_or(0, |g| g.windows.len()) {
             0 => (3, 0),
             n => (n.min(MOST) + 4, 2),
@@ -109,6 +109,10 @@ impl Menu {
             row("look", Some("sliders"), "Make it yours").on_click(cx.listener(|this, _, _, cx| {
                 let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
                 toggle(&this.hub, Panel::Look, x, monitor, cx);
+            })).into_any_element(),
+            row("shots", Some("screenshot"), "Screenshots").on_click(cx.listener(|this, _, _, cx| {
+                let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
+                toggle(&this.hub, Panel::Shots, x, monitor, cx);
             })).into_any_element(),
             row("tray", Some("expand"), "Show the Windows taskbar").on_click(cx.listener(|this, _, _, cx| {
                 close(&this.hub, cx);
