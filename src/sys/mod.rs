@@ -3,16 +3,24 @@
 
 pub mod apps;
 pub mod audio;
+pub mod bin;
+pub mod boot;
 pub mod clip;
 pub mod desk;
 pub mod dib;
+pub mod disk;
 pub mod drag;
 pub mod files;
 pub mod icons;
 pub mod keys;
+pub mod load;
 pub mod media;
+pub mod procs;
+pub mod safe;
 pub mod shots;
+pub mod space;
 pub mod stats;
+pub mod sweep;
 pub mod tray;
 
 use std::sync::Arc;

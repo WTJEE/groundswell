@@ -3,6 +3,7 @@
 
 pub mod clean;
 pub mod files;
+mod parts;
 pub mod tasks;
 
 use crate::sys::{apps, wide};
