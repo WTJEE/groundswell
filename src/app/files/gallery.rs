@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// The size of icons in the list, and the largest in the grid, in points.
 pub const ICONS: (f32, f32) = (18., 72.);
 /// Most bytes of pictures to keep.
-const ROOM: usize = 40 << 20;
+const ROOM: usize = 24 << 20;
 
 struct Shown {
     /// Small and large, or the same one twice. None if there is no picture.
@@ -79,7 +79,7 @@ impl Gallery {
 
     /// What a file looks like, and its width and height, if it looks like anything.
     pub fn inside(&mut self, f: &Folder, i: usize, side: f32) -> Option<(Arc<RenderImage>, (u32, u32))> {
-        if !kinds::has_inside(f.ext(i)) || f.items[i].is(CLOUD) {
+        if !kinds::has_inside(f.ext(i)) || f.items[i].size == 0 || f.items[i].is(CLOUD) {
             return None;
         }
         // In a few steps only, so that not every change of the size makes all of them anew.
