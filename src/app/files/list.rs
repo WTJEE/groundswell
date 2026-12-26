@@ -83,9 +83,15 @@ impl Files {
             return;
         }
         cx.stop_active_drag(window);
-        let (paths, from) = (std::mem::take(&mut self.dragged), self.window);
-        // Windows listens to the mouse by itself until the button is released, so not in here.
-        cx.spawn(async move |_, _| _ = drag::out(from, &paths, false)).detach();
+        let (paths, from, view) = (std::mem::take(&mut self.dragged).to_vec(), self.window, window.window_handle());
+        cx.spawn(async move |_, cx| {
+            // From here on Windows keeps the mouse for itself. For GPUI the button comes up now,
+            // and far away, so that nothing counts as clicked.
+            let up = MouseUpEvent { button: MouseButton::Left, position: point(px(-1e4), px(-1e4)), modifiers: Modifiers::default(), click_count: 1 };
+            _ = view.update(cx, |_, window, cx| window.dispatch_event(PlatformInput::MouseUp(up), cx));
+            _ = drag::begin(from, paths, false).recv().await;
+        })
+        .detach();
     }
 
     fn row_height(&self) -> f32 {

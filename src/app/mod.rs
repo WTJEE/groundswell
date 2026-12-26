@@ -5,12 +5,43 @@ pub mod clean;
 pub mod files;
 pub mod tasks;
 
-use crate::sys::wide;
+use crate::sys::{apps, wide};
 use crate::ui::*;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// What the bar can start, by the word that starts it.
-pub const ALL: [(&str, &str, &str); 3] = [("--files", "Files", "folder"), ("--tasks", "Tasks", "gauge"), ("--clean", "Cleaner", "trash")];
+/// What they are: the word that starts them, their name, and their symbol.
+const ALL: [(&str, &str, &str); 3] = [("--files", "Files", "folder"), ("--tasks", "Tasks", "gauge"), ("--clean", "Cleaner", "trash")];
+
+/// Begins the address under which the bar opens one of them, e.g. "groundswell:--files".
+const SCHEME: &str = "groundswell:";
+
+/// All of them, for the lists of programs.
+pub fn all() -> impl Iterator<Item = apps::App> {
+    ALL.iter().map(|(word, name, _)| apps::App { id: format!("Groundswell.{name}"), name: name.to_string(), open: format!("{SCHEME}{word}") })
+}
+
+/// The symbol of one of them, by the id Windows knows its windows by.
+pub fn symbol(id: &str) -> Option<&'static str> {
+    let name = id.strip_prefix("Groundswell.")?;
+    ALL.iter().find(|a| a.1.eq_ignore_ascii_case(name)).map(|a| a.2)
+}
+
+/// Their icon: the symbol on a tile.
+pub fn tile(symbol: &str, side: f32) -> Div {
+    div().size(px(side)).flex_none().flex().items_center().justify_center().rounded(px(side * 0.27)).bg(blue().opacity(0.20)).child(icon(symbol, side * 0.66, blue()))
+}
+
+/// Starts one of them if the address is theirs.
+pub fn start(address: &str) -> bool {
+    let Some(what) = address.strip_prefix(SCHEME) else { return false };
+    let (word, rest) = what.split_once(' ').unwrap_or((what, ""));
+    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(word).args((!rest.is_empty()).then_some(rest)).spawn());
+    if let Err(e) = started {
+        eprintln!("{what} did not start: {e}");
+    }
+    true
+}
 
 /// Set for tests: windows open far away from every screen and never take the keyboard.
 pub fn away() -> bool {
@@ -22,16 +53,17 @@ pub fn demo() -> bool {
     std::env::args().any(|a| a == "--demo")
 }
 
-/// Starts one of them from the bar.
-pub fn start(args: &[&str]) {
-    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
-    if let Err(e) = started {
-        eprintln!("{args:?} did not start: {e}");
-    }
-}
-
 /// The process behind one of the words in `ALL`.
 pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
+    if let Some((_, name, _)) = ALL.iter().find(|a| a.0 == word) {
+        // The bar keeps them apart by this, although they are one file.
+        let id = wide(&format!("Groundswell.{name}"));
+        unsafe { _ = SetCurrentProcessExplicitAppUserModelID(id.ptr()) };
+        // One window is enough where there is only one thing to show.
+        if word != "--files" && !away() && show_other(name) {
+            return cx.quit();
+        }
+    }
     match word {
         "--files" => open("Files", "folder", files::size(), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.iter().find(|a| !a.starts_with("--")).cloned(), window, cx)).into()),
         "--tasks" => open("Tasks", "gauge", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| tasks::Tasks::new(window, cx)).into()),
@@ -124,19 +156,15 @@ impl Render for Frame {
 
 /// Opens a file with the program for it, or a folder, or a page.
 pub fn launch(what: &str) {
-    crate::sys::apps::open(what, false);
+    apps::open(what, false);
 }
 
-/// Shows a window of the same kind that is open already, instead of a second one.
-pub fn show_other(title: &str) -> bool {
-    let title = wide(title);
-    unsafe {
-        match FindWindowW(None, title.ptr()) {
-            Ok(h) => {
-                crate::sys::apps::show(h.0 as isize);
-                true
-            }
-            Err(_) => false,
-        }
+/// Shows the window of this name that another of our processes has open already.
+fn show_other(title: &str) -> bool {
+    let (title, me) = (wide(title), std::env::current_exe().unwrap_or_default());
+    let other = unsafe { FindWindowW(None, title.ptr()) }.ok().filter(|h| me.as_os_str().eq_ignore_ascii_case(apps::exe_of(*h)));
+    if let Some(h) = other {
+        apps::show(h.0 as isize);
     }
+    other.is_some()
 }

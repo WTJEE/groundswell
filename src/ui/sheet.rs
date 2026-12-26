@@ -78,6 +78,8 @@ pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App)
         Panel::Quick => cx.new(|cx| quick::Quick::new(hub, window, cx)).into(),
         Panel::Day => cx.new(|cx| day::Day::new(hub, window, cx)).into(),
         Panel::Look => cx.new(|cx| look::Looks::new(hub, cx)).into(),
+        Panel::Shots => cx.new(|cx| shots::Album::new(hub, window, cx)).into(),
+        Panel::Song => cx.new(|cx| song::Player::new(hub, true, cx)).into(),
         Panel::Menu(target) => cx.new(|cx| menu::Menu::new(hub, target, window, cx)).into(),
         Panel::Peek(id) => cx.new(|cx| peek::Peek::new(hub, id, window, cx)).into(),
     }
@@ -89,6 +91,8 @@ pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
         Panel::Quick => quick::SIZE,
         Panel::Day => day::SIZE,
         Panel::Look => look::SIZE,
+        Panel::Shots => shots::SIZE,
+        Panel::Song => song::SIZE,
         Panel::Menu(target) => menu::size(hub, target),
         Panel::Peek(id) => peek::size(hub, id),
     }
@@ -105,7 +109,7 @@ pub struct Shape {
 }
 
 pub fn shape(panel: &Panel) -> Shape {
-    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_)), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look), tall: matches!(panel, Panel::Start) }
+    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look | Panel::Shots), tall: matches!(panel, Panel::Start) }
 }
 
 /// How long a panel takes to leave.
@@ -244,7 +248,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
     let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
     let spot = spot(hub.read(cx), &panel, x, s);
     let shape = shape(&panel);
-    let focus = !matches!(panel, Panel::Peek(_)) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
+    let focus = !matches!(panel, Panel::Peek(_) | Panel::Song) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
     let (me, what) = (hub.clone(), panel.clone());
     hub.update(cx, |hub, cx| {
         hub.open = Some(Open { panel: panel.clone(), monitor, x, window: None });

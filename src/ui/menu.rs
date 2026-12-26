@@ -19,7 +19,7 @@ pub struct Menu {
 
 pub fn size(hub: &Hub, target: &Option<String>) -> (f32, f32) {
     let (rows, lines) = match target {
-        None => (6, 2),
+        None => (9, 2),
         Some(id) => match hub.group(id).map_or(0, |g| g.windows.len()) {
             0 => (3, 0),
             n => (n.min(MOST) + 4, 2),
@@ -110,14 +110,20 @@ impl Menu {
                 let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
                 toggle(&this.hub, Panel::Look, x, monitor, cx);
             })).into_any_element(),
+            row("shots", Some("screenshot"), "Screenshots").on_click(cx.listener(|this, _, _, cx| {
+                let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
+                toggle(&this.hub, Panel::Shots, x, monitor, cx);
+            })).into_any_element(),
+            row("files", Some("folder"), "Files").on_click(self.act(cx, |h, _| h.launch("groundswell:--files", false))).into_any_element(),
+            row("tasks", Some("gauge"), "Tasks").on_click(self.act(cx, |h, _| h.launch("groundswell:--tasks", false))).into_any_element(),
+            row("clean", Some("trash"), "Cleaner").on_click(self.act(cx, |h, _| h.launch("groundswell:--clean", false))).into_any_element(),
+            line().into_any_element(),
+            check("boot", "power", "Start with Windows", boot).on_click(self.act(cx, move |h, cx| h.start_with_windows(!boot, cx))).into_any_element(),
+            check("key", "windows", "Windows key opens the menu", key).on_click(self.act(cx, move |h, cx| h.use_win_key(!key, cx))).into_any_element(),
             row("tray", Some("expand"), "Show the Windows taskbar").on_click(cx.listener(|this, _, _, cx| {
                 close(&this.hub, cx);
                 sheet::reveal(&this.hub, cx);
             })).into_any_element(),
-            row("tasks", Some("gauge"), "Task Manager").on_click(self.act(cx, |h, _| h.launch("taskmgr", false))).into_any_element(),
-            line().into_any_element(),
-            check("boot", "power", "Start with Windows", boot).on_click(self.act(cx, move |h, cx| h.start_with_windows(!boot, cx))).into_any_element(),
-            check("key", "windows", "Windows key opens the menu", key).on_click(self.act(cx, move |h, cx| h.use_win_key(!key, cx))).into_any_element(),
             line().into_any_element(),
             row("quit", Some("close"), "Quit Groundswell").on_click(|_, _, cx| cx.quit()).into_any_element(),
         ]

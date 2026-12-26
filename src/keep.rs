@@ -45,6 +45,26 @@ pub struct Keep {
     /// The Windows key opens the menu.
     pub win_key: bool,
     pub look: Look,
+    pub shots: Shots,
+}
+
+/// Pictures of the screen, kept for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shots {
+    pub on: bool,
+    /// How long our own copies are kept.
+    pub hours: u32,
+    /// How many minutes the newest one waits on the bar, 0 being until it is replaced.
+    pub stay: u32,
+    /// Those in the Screenshots folder count, too.
+    pub folder: bool,
+}
+
+impl Default for Shots {
+    fn default() -> Self {
+        Self { on: true, hours: 24, stay: 5, folder: true }
+    }
 }
 
 /// How the bar looks. Sizes are 0, 1 or 2.
@@ -93,13 +113,19 @@ impl Look {
 
 impl Default for Keep {
     fn default() -> Self {
-        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, look: Look::default() }
+        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, look: Look::default(), shots: Shots::default() }
     }
 }
 
 /// Where Groundswell and its programs keep their files.
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Groundswell")))
+}
+
+/// Where pictures of the screen wait until they are thrown away. Too much to roam with a profile.
+pub fn shots() -> Option<PathBuf> {
+    let base = std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Groundswell")))?;
+    Some(base.join("Shots"))
 }
 
 fn file() -> Option<PathBuf> {
