@@ -4,6 +4,7 @@ pub use crate::looks::Look;
 use crate::sys::{apps::App, thread};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -91,10 +92,29 @@ fn file() -> Option<PathBuf> {
     Some(home()?.join("groundswell.json"))
 }
 
+/// The settings are there but could not be read. They are not written over.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
 impl Keep {
     pub fn load() -> Self {
         let Some(path) = file() else { return Self::default() };
-        let Ok(text) = std::fs::read(&path) else { return Self::default() };
+        let mut tries = 0;
+        let text = loop {
+            match std::fs::read(&path) {
+                Ok(text) => break text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+                // Right after the start of Windows a virus scanner may hold it for a moment.
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", path.display());
+                    UNREAD.store(true, SeqCst);
+                    return Self::default();
+                }
+            }
+        };
         serde_json::from_slice(&text).unwrap_or_else(|e| {
             // Whatever is in there may still be worth something to its owner.
             eprintln!("{}: {e}", path.display());
@@ -117,6 +137,9 @@ impl Keep {
     }
 
     fn write(&self) {
+        if UNREAD.load(SeqCst) {
+            return;
+        }
         let Some(path) = file() else { return };
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {

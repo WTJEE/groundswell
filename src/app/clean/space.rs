@@ -212,6 +212,13 @@ impl Clean {
     fn ask_for(&mut self, item: Item, cx: &mut Cx) {
         let (Some(path), Some(t)) = (self.space.path(&item), &self.space.tree) else { return };
         let size = self.space.size(&item);
+        if let Item::Folder(f) = &item
+            && !t.is_whole(*f)
+        {
+            // Nobody knows how much it holds, and so nobody knows whether the bin has room.
+            self.space.said = Some((format!("“{}” stays. Not everything in it could be read, so its size is not known.", t.name(*f)), true));
+            return cx.notify();
+        }
         let target = match item {
             Item::Folder(f) => Target { item: (f, None), name: t.name(f), path, size, files: t.files(f) },
             Item::File(f, name, _) => Target { item: (f, Some(name.clone())), name, path, size, files: 1 },
@@ -229,7 +236,10 @@ impl Clean {
         }
         self.space.moving = true;
         let (turn, path, owner) = (self.space.turn, t.path.clone(), if super::super::away() { 0 } else { self.owner });
-        let done = work("recycle", move || bin::put(&path, t.size, owner));
+        let done = work("recycle", move || {
+            let _held = crate::sys::sweep::at_work();
+            bin::put(&path, t.size, owner)
+        });
         cx.spawn(async move |this, cx| {
             let Ok(done) = done.recv().await else { return };
             _ = this.update(cx, |this, cx| {
@@ -355,7 +365,7 @@ impl Clean {
         };
         let about = match &item {
             Item::Folder(f) if t.is_closed(*f) => "Closed to you".into(),
-            Item::Folder(f) => files(t.files(*f) as u64),
+            Item::Folder(f) => files(t.files(*f) as u64) + if t.is_whole(*f) { "" } else { " or more" },
             Item::File(f, ..) if s.view == 1 => t.trail(*f).iter().skip(1).map(|i| t.name(*i)).collect::<Vec<_>>().join("\\"),
             _ => String::new(),
         };
@@ -420,7 +430,9 @@ impl Clean {
                 // On a whole drive it is known how much there should be.
                 let used = self.drives.iter().find(|d| std::path::Path::new(&d.root) == t.root).map(|d| d.total - d.free);
                 let unseen = used.unwrap_or(0).saturating_sub(t.size(0));
-                if unseen > 1 << 30 {
+                if t.cut {
+                    says = format!("Stopped early. {} seen so far, and there is more", files(t.files(0) as u64));
+                } else if unseen > 1 << 30 {
                     says += &format!("  ·  {} more is not shown to you", bytes(unseen));
                 } else if t.closed > 0 {
                     says += &format!("  ·  {} folders are closed to you", count(t.closed as u64));

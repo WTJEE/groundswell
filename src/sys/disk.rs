@@ -43,7 +43,7 @@ pub struct Entry<'a> {
     pub cloud: bool,
     /// The same for all names of one file.
     pub id: u64,
-    /// When it came here or was changed, whichever is later, in Windows' time.
+    /// When it was made, changed, moved or renamed, whichever is the latest, in Windows' time.
     pub newest: i64,
 }
 
@@ -84,7 +84,7 @@ pub fn list(path: &[u16], room: &mut Room, mut f: impl FnMut(Entry)) -> Result<(
                     link: has(FILE_ATTRIBUTE_REPARSE_POINT) && e.EaSize & 0x2000_0000 != 0,
                     cloud: has(FILE_ATTRIBUTE_RECALL_ON_OPEN) || has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) || has(FILE_ATTRIBUTE_OFFLINE),
                     id: e.FileId as u64,
-                    newest: e.CreationTime.max(e.LastWriteTime),
+                    newest: e.CreationTime.max(e.LastWriteTime).max(e.ChangeTime),
                 });
             }
             if e.NextEntryOffset == 0 {

@@ -100,6 +100,7 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
         if away() {
             let h = cx.update(|cx| sheet::settle(window, true, cx));
             if let Some(h) = h {
+                sheet::unlisted(h);
                 unsafe { _ = SetWindowPos(h, None, -9000, 100, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) };
             }
         }

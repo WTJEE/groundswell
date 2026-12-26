@@ -33,7 +33,7 @@ pub fn start(tx: Tx, sizes: Sizes) -> mpsc::Sender<Want> {
             loop {
                 let Ok((id, places)) = asked.lock().unwrap().recv() else { return };
                 if let Some(icon) = places.iter().find_map(|p| load(p, sizes))
-                    && tx.send_blocking(Event::Icon(id, icon)).is_err()
+                    && tx.send_blocking(Event::Icon(id, sizes, icon)).is_err()
                 {
                     return;
                 }

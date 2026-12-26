@@ -107,7 +107,8 @@ impl TextInput {
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        let ctrl = m.control;
+        // The right Alt key counts as both, and writes letters such as ą.
+        let ctrl = m.control && !m.alt;
         let word = ctrl;
         let sel = self.selection.clone();
         match e.keystroke.key.as_str() {

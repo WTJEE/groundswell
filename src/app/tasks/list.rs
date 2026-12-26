@@ -215,7 +215,7 @@ impl Tasks {
             self.opened = Some((lead, Instant::now()));
         } else {
             self.open.remove(&lead);
-            self.chosen = Some(What { key: lead, all: true });
+            self.choose(Some(What { key: lead, all: true }), cx);
         }
         self.arrange(cx);
         cx.notify();
@@ -541,7 +541,12 @@ impl Tasks {
     fn foot(&mut self, cx: &mut Cx) -> Div {
         let base = div().flex_none().h(px(64.)).mt(px(6.)).px(px(PAD)).flex().items_center().gap(px(12.)).border_t_1().border_color(ink(0.06));
         let words = |big: String, small: String, colour: Hsla| div().flex_1().min_w_0().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(big)).child(note(small).truncate().text_color(colour));
-        let Some(what) = self.chosen else {
+        // A question is about what was asked, whatever is chosen by now.
+        let asked = match &self.leaving {
+            Some(Leaving::Sure(w) | Leaving::Asked(w, ..)) => Some(*w),
+            None => None,
+        };
+        let Some(what) = asked.or(self.chosen) else {
             if let Some((text, bad)) = &self.said {
                 return base.child(icon(if *bad { "shield" } else { "check" }, 18., if *bad { ember() } else { blue() })).child(div().flex_1().min_w_0().truncate().child(text.clone()));
             }
@@ -565,8 +570,9 @@ impl Tasks {
             }
             Some(Leaving::Asked(_, at, _)) => {
                 let long = at.elapsed() > Duration::from_secs(2);
-                let how = if long { "It is still there, and may be asking you something. By force, what is not saved is lost." } else { "Its windows were asked to close." };
-                return base.child(words(name, how.into(), ink(SOFT))).when(long, |d| d.child(danger("force", "End by force").on_click(force))).child(chip("keep", "Leave it", false).on_click(off));
+                let all = if parts > 1 { format!("By force, all {parts} processes end, and what is not saved is lost.") } else { "By force, what is not saved is lost.".into() };
+                let how = if long { format!("It is still there, and may be asking you something. {all}") } else { "Its windows were asked to close.".into() };
+                return base.child(words(name, how, ink(SOFT))).when(long, |d| d.child(danger("force", "End by force").on_click(force))).child(chip("keep", "Leave it", false).on_click(off));
             }
             None => {}
         }

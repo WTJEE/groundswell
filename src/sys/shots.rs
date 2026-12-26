@@ -442,9 +442,10 @@ impl Keeper {
             }
             Do::Delete(id) => self.delete(id),
             Do::Clear => {
-                for s in self.all.iter().filter(|s| s.own) {
-                    self.remove_own(&s.path);
-                }
+                // Also those that are not shown, because their owner has a file of them.
+                let all: Vec<PathBuf> = self.dir.iter().flat_map(fs::read_dir).flatten().flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())).map(|f| f.path()).collect();
+                all.iter().for_each(|p| self.remove_own(p));
+                self.later.clear();
                 self.look();
             }
         }

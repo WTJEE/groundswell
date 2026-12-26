@@ -375,6 +375,29 @@ impl Hub {
             cx.notify();
         });
         self.save();
+        self.sharpen(cx);
+    }
+
+    /// The main screen has another scaling now.
+    pub fn rescale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.scale = scale;
+        self.sharpen(cx);
+        cx.notify();
+    }
+
+    /// Lets go of the icons of files that were found once. They are looked up again when needed.
+    fn forget_files(&mut self, cx: &mut Context<Self>) {
+        let stay: HashSet<String> = self.groups().into_iter().map(|g| g.id).chain(self.apps.iter().map(|a| a.id.clone())).chain(self.recent.iter().map(|r| r.path.clone())).collect();
+        self.asked.borrow_mut().retain(|id| stay.contains(id));
+        let old: Vec<String> = self.icons.keys().filter(|k| !stay.contains(*k)).cloned().collect();
+        for (a, b) in old.iter().filter_map(|k| self.icons.remove(k)) {
+            cx.drop_image(a, None);
+            cx.drop_image(b, None);
+        }
+    }
+
+    /// Makes the icons anew if they are drawn at another size than before.
+    fn sharpen(&mut self, cx: &mut Context<Self>) {
         let made = sizes(&self.keep.look, self.scale);
         if std::mem::replace(&mut self.made, made) != made {
             // Sharp only at the size they were made for.
@@ -472,7 +495,12 @@ impl Hub {
                 a.sort_by_cached_key(|a| a.name.to_lowercase());
                 self.apps = a;
             }
-            Event::Icon(id, i) => {
+            // One that was asked for before the size changed comes too late.
+            Event::Icon(_, made, _) if made != self.made => {}
+            Event::Icon(id, _, i) => {
+                if self.icons.len() > self.apps.len() + 400 {
+                    self.forget_files(cx);
+                }
                 if let Some(old) = self.icons.insert(id, (paint(&i.small), paint(&i.big))) {
                     cx.drop_image(old.0, None);
                     cx.drop_image(old.1, None);

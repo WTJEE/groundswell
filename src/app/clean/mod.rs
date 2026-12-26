@@ -22,9 +22,10 @@ const PAGES: [(&str, &str); 2] = [("broom", "Clean up"), ("drive", "What takes s
 
 /// What waits for a yes.
 enum Ask {
-    /// The groups, by their place, and how much they hold.
-    Groups(Vec<usize>, u64),
-    Bin(u64, u64),
+    /// The parts, by the place of their group and their own, and how much they hold.
+    Groups(Vec<(usize, usize)>, u64),
+    /// How much, how many, and whether that is more than what was asked about before.
+    Bin(u64, u64, bool),
     One(space::Target),
 }
 
@@ -183,9 +184,12 @@ impl Clean {
         let cancel = self.cancel(cx);
         Some(match self.ask.as_ref()? {
             Ask::Groups(which, size) => {
-                let rows = which.iter().map(|i| {
+                let mut groups: Vec<usize> = which.iter().map(|w| w.0).collect();
+                groups.dedup();
+                let rows = groups.iter().map(|i| {
                     let g = &self.sweep.groups[*i];
-                    div().flex().justify_between().gap(px(12.)).child(div().flex().items_center().gap(px(9.)).child(icon(g.symbol, 16., ink(SOFT))).child(g.name)).child(div().text_color(ink(TEXT)).child(bytes(self.sweep.size(*i)))).into_any_element()
+                    let name = g.place.as_ref().map_or_else(|| g.name.to_string(), |p| format!("{}, {p}", g.name));
+                    div().flex().justify_between().gap(px(12.)).child(div().flex().items_center().gap(px(9.)).child(icon(g.symbol, 16., ink(SOFT))).child(name)).child(div().text_color(ink(TEXT)).child(bytes(self.sweep.size(*i)))).into_any_element()
                 });
                 let list = card().p(px(12.)).flex().flex_col().gap(px(9.)).children(rows.collect::<Vec<_>>()).into_any_element();
                 let body = vec![list, text("These files are deleted for good, not moved to the Recycle Bin: there they would still take the same space. Whatever is in use stays.".into())];
@@ -193,9 +197,10 @@ impl Clean {
                 let yes = danger("yes", label.clone()).on_click(cx.listener(move |this, _, _, cx| this.clean(which.clone(), cx)));
                 question("broom", format!("{label}?"), body, vec![cancel, yes.into_any_element()]).into_any_element()
             }
-            Ask::Bin(size, n) => {
+            Ask::Bin(size, n, more) => {
                 let things = if *n == 1 { "One thing is".to_string() } else { format!("{} things are", count(*n)) };
-                let body = vec![text(format!("{things} in it, {} in all, from every drive. After this, none of it can be brought back.", bytes(*size)))];
+                let since = if *more { "More was thrown away in the meantime. " } else { "" };
+                let body = vec![text(format!("{since}{things} in it, {} in all, from every drive. After this, none of it can be brought back.", bytes(*size)))];
                 let yes = danger("yes", format!("Empty it, {}", bytes(*size))).on_click(cx.listener(|this, _, _, cx| this.empty_bin(cx)));
                 question("trash", "Empty the Recycle Bin?", body, vec![cancel, yes.into_any_element()]).into_any_element()
             }

@@ -46,7 +46,9 @@ fn main() {
             if !app::demo() {
                 ui::paint_all(keep::Keep::load().look.colour);
             }
-            return run(move |cx| app::main(&word, rest, cx));
+            run(move |cx| app::main(&word, rest, cx));
+            // Whatever is being deleted together is deleted together.
+            return sys::sweep::finish();
         }
         _ => {}
     }
@@ -106,6 +108,7 @@ fn stage(args: &[String], cx: &mut App) {
         // Far away from every screen, so that nobody is disturbed.
         let window = window.await?;
         if let Some(at) = cx.update(|cx| sheet::settle(window, true, cx)) {
+            sheet::unlisted(at);
             unsafe { _ = SetWindowPos(at, None, -9000, 100, w as i32 + 16, h as i32 + 8, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER) };
         }
         anyhow::Ok(())
@@ -184,6 +187,9 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
             moved
         });
         return stand(all, hub, &moved, cx);
+    }
+    if let Some(s) = screens.first().filter(|s| all.read(cx).screens.first().is_some_and(|b| b.scale != s.scale)) {
+        hub.update(cx, |h, cx| h.rescale(s.scale, cx));
     }
     sheet::close(hub, cx);
     desk::release_all();

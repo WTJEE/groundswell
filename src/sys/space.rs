@@ -19,6 +19,8 @@ struct Dir {
     letters: u16,
     /// Windows did not let us look.
     closed: bool,
+    /// It or something in it was not read, so it holds more than its size says.
+    part: bool,
     first: u32,
     folders: u32,
     /// Everything below it, too.
@@ -41,6 +43,8 @@ pub struct Tree {
     pub big: Vec<Big>,
     /// Folders Windows did not let us look into.
     pub closed: u32,
+    /// Someone stopped before all of it was read.
+    pub cut: bool,
     pub time: std::time::Duration,
 }
 
@@ -65,6 +69,8 @@ struct Look {
     size: u64,
     files: u32,
     closed: bool,
+    /// Nobody looked.
+    left: bool,
     folders: Vec<(u32, u16)>,
     names: Vec<u16>,
     /// Files that may have more names, and files that may be among the largest.
@@ -87,7 +93,8 @@ fn look(path: &[u16], room: &mut disk::Room, every: bool, floor: u64) -> Look {
         }
         l.files += 1;
         l.size += e.size;
-        if e.size >= TWICE || every && e.size > 0 {
+        // Some file systems number nothing.
+        if e.id != 0 && (e.size >= TWICE || every && e.size > 0) {
             l.twice.push((e.id, e.size));
         }
         if e.size > floor {
@@ -107,7 +114,7 @@ fn windows_folder() -> Option<String> {
 pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) -> Tree {
     let begun = std::time::Instant::now();
     let mut told = begun;
-    let mut t = Tree { root: root.to_path_buf(), dirs: vec![Dir::default()], names: vec![], big: vec![], closed: 0, time: Default::default() };
+    let mut t = Tree { root: root.to_path_buf(), dirs: vec![Dir::default()], names: vec![], big: vec![], closed: 0, cut: false, time: Default::default() };
     let windows = windows_folder().unwrap_or_default();
     // Which folder at the top each one belongs to, and whether it is part of Windows.
     let (mut top, mut system): (Vec<u32>, Vec<bool>) = (vec![0], vec![!windows.is_empty() && root.to_string_lossy().to_lowercase().starts_with(&windows)]);
@@ -124,7 +131,7 @@ pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) ->
         // Outwards from the root, some thousand folders at a time.
         while next < t.dirs.len() && !stop.load(Relaxed) {
             let to = t.dirs.len().min(next + 4096);
-            let one = |room: &mut disk::Room, i: usize| if stop.load(Relaxed) { Look::default() } else { look(&t.wide(i as u32), room, system[i], floor) };
+            let one = |room: &mut disk::Room, i: usize| if stop.load(Relaxed) { Look { left: true, ..Default::default() } } else { look(&t.wide(i as u32), room, system[i], floor) };
             let found: Vec<Look> = (next..to).into_par_iter().map_init(disk::room, one).collect();
             for (i, l) in (next as u32..).zip(found) {
                 let mut size = l.size;
@@ -140,7 +147,9 @@ pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) ->
                 let first = t.dirs.len() as u32;
                 let d = &mut t.dirs[i as usize];
                 (d.size, d.files, d.closed, d.first, d.folders) = (size, l.files, l.closed, first, l.folders.len() as u32);
+                d.part = l.closed || l.left;
                 t.closed += l.closed as u32;
+                t.cut |= l.left;
                 for (at, letters) in l.folders {
                     t.dirs.push(Dir { parent: i, name: base + at, letters, ..Default::default() });
                     top.push(if i == 0 { tops.len() as u32 } else { top[i as usize] });
@@ -151,7 +160,7 @@ pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) ->
                     }
                 }
                 for (size, id, name) in l.big {
-                    if again.contains(&id) {
+                    if id != 0 && again.contains(&id) {
                         continue;
                     }
                     big.push(Reverse((size, i, name)));
@@ -174,12 +183,17 @@ pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) ->
             }
         }
     });
+    // What is still in the list was found, but not read.
+    let read = next.min(t.dirs.len());
+    t.cut |= read < t.dirs.len();
+    t.dirs[read..].iter_mut().for_each(|d| d.part = true);
     // From the outside in, every folder adds what it has to the one it is in.
     for i in (1..t.dirs.len()).rev() {
         let d = t.dirs[i];
         let p = &mut t.dirs[d.parent as usize];
         p.size += d.size;
         p.files += d.files;
+        p.part |= d.part;
     }
     t.big = big.into_iter().map(|Reverse((size, folder, name))| Big { size, name, folder }).collect();
     t.big.sort_by_key(|b| Reverse(b.size));
@@ -239,6 +253,11 @@ impl Tree {
         self.dirs[i as usize].closed
     }
 
+    /// Whether everything in it was read.
+    pub fn is_whole(&self, i: u32) -> bool {
+        !self.dirs[i as usize].part
+    }
+
     pub fn folders(&self, i: u32) -> impl Iterator<Item = u32> + use<> {
         let d = self.dirs[i as usize];
         d.first..d.first + d.folders
@@ -263,7 +282,7 @@ impl Tree {
 
     /// A made-up one, for pictures. Folders come before what is in them.
     pub fn made_up(root: &str, all: &[(&str, u64, u32)], big: &[(&str, &str, u64)]) -> Self {
-        let mut t = Tree { root: root.into(), dirs: vec![Dir::default()], names: vec![], big: vec![], closed: 0, time: std::time::Duration::from_millis(5400) };
+        let mut t = Tree { root: root.into(), dirs: vec![Dir::default()], names: vec![], big: vec![], closed: 0, cut: false, time: std::time::Duration::from_millis(5400) };
         let mut paths = vec![String::new()];
         let mut at = 0;
         while at < t.dirs.len() {
@@ -310,6 +329,9 @@ pub struct Drive {
 
 /// The drives in this computer. Others, such as those of a network, may let one wait.
 pub fn drives() -> Vec<Drive> {
+    use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+    // An empty card reader is no reason to ask for a card.
+    _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, None) };
     let letters = unsafe { GetLogicalDrives() };
     let one = |i: u32| {
         let root = format!("{}:\\", (b'A' + i as u8) as char);
@@ -365,6 +387,16 @@ mod tests {
         t.forget(a, Some("big.bin"), 3 << 20, 1);
         assert_eq!((t.size(0), t.files(a), t.big.len()), (3 * 12288, 2, 0));
         assert_eq!(files(&y.0.join("a")).len(), 2);
+    }
+
+    #[test]
+    fn what_was_stopped_says_so() {
+        let y = Yard::new("cut");
+        y.file(r"a\deep\1");
+        let whole = scan(&y.0, &AtomicBool::new(false), |_| ());
+        assert!(!whole.cut && whole.is_whole(0));
+        let t = scan(&y.0, &AtomicBool::new(true), |_| ());
+        assert!(t.cut && !t.is_whole(0));
     }
 
     #[test]
