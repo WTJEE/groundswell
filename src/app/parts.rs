@@ -122,7 +122,7 @@ pub fn curve(values: Vec<f32>, most: f32, long: usize, colour: Hsla, filled: boo
 }
 
 /// A thin bar at the right that shows how far a list is, and can be dragged.
-pub fn scroller(at: &ScrollHandle, held: &Rc<Cell<Option<Pixels>>>) -> impl IntoElement {
+pub fn scroller(at: &ScrollHandle, held: &Rc<Cell<Option<Pixels>>>) -> Canvas<Hitbox> {
     let (at, held) = (at.clone(), held.clone());
     let place = move |b: Bounds<Pixels>, at: &ScrollHandle| {
         let most = at.max_offset().y;

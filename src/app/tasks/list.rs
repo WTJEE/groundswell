@@ -412,7 +412,7 @@ impl Tasks {
                 .flex_col()
                 .justify_center()
                 .items_end()
-                .pr(px(12.))
+                .pr(px(8.))
                 .child(div().text_size(pt(15.)).font_weight(FontWeight::SEMIBOLD).child(total(by)))
                 .child(div().flex().items_center().gap(px(3.)).children(arrow(by)).child(note(name)))
         };

@@ -64,7 +64,7 @@ impl Tasks {
             .child(div().flex_1().min_h_0().flex().gap(px(16.)).child(div().flex_1().min_w_0().child(curve(p.cpu.values(), 1., LONG, blue(), true, 1.6).size_full())).child(div().w(relative(0.44)).grid().grid_cols(columns).gap(px(5.)).children(cores)))
             .child(div().flex().gap(px(16.)).child(below(format!("{} processes  ·  {} threads  ·  {} handles", l.processes, crate::sys::disk::count(l.threads as u64), crate::sys::disk::count(l.handles as u64))).flex_1()).child(below(format!("{n} logical cores")).w(relative(0.44))));
         let mut cards = vec![one(
-            "awake",
+            "memory",
             "Memory",
             String::new(),
             percent(l.memory as f32 / whole as f32),
@@ -88,7 +88,7 @@ impl Tasks {
         } else {
             div().pt(px(120.)).flex().justify_center().child(note("Measuring"))
         };
-        div().id("load").flex_1().min_h_0().overflow_y_scroll().px(px(PAD)).pb(px(PAD)).child(body)
+        div().relative().flex_1().min_h_0().child(div().id("load").size_full().track_scroll(&self.load_scroll).overflow_y_scroll().px(px(PAD)).pb(px(PAD)).child(body)).child(scroller(&self.load_scroll, &self.held).right(px(3.)))
     }
 }
 

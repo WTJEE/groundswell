@@ -100,6 +100,7 @@ pub struct Tasks {
     load: crate::sys::load::Load,
     past: Past,
     processor: String,
+    load_scroll: ScrollHandle,
 
     starts: Option<Vec<crate::sys::boot::Entry>>,
     admin: bool,
@@ -168,6 +169,7 @@ impl Tasks {
             load: Default::default(),
             past: Past::default(),
             processor: String::new(),
+            load_scroll: ScrollHandle::new(),
             starts: None,
             admin: false,
             starts_scroll: ScrollHandle::new(),
