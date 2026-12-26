@@ -2,6 +2,7 @@
 
 pub mod bar;
 pub mod day;
+pub mod flow;
 pub mod icons;
 pub mod input;
 pub mod living;

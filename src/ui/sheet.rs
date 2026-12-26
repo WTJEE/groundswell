@@ -100,17 +100,19 @@ pub struct Shape {
     pub small: bool,
     /// Only as high as what is in it. The size from `measure` is the most it may take.
     pub fits: bool,
+    /// Comes up from behind the bar as a whole.
+    pub tall: bool,
 }
 
 pub fn shape(panel: &Panel) -> Shape {
-    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_)), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look) }
+    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_)), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look), tall: matches!(panel, Panel::Start) }
 }
 
 /// How long a panel takes to leave.
 pub const LEAVE: Duration = Duration::from_millis(130);
 
 /// The ground every panel stands on. It rises from behind the bar and sinks back there.
-pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits }: Shape, leaving: bool) -> impl IntoElement {
+pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits, tall }: Shape, leaving: bool) -> impl IntoElement {
     let round = if small { 14. } else { ROUND };
     let shadow = |a, y: f32, blur: f32| BoxShadow { color: black().opacity(a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false };
     div()
@@ -130,10 +132,14 @@ pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits }: Sha
         .occlude()
         .with_animation(
             ElementId::from((id.into(), if leaving { "leave" } else { "arrive" })),
-            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else { 300 })).with_easing(ease_out_quint()) },
+            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else if tall { 380 } else { 300 })).with_easing(ease_out_quint()) },
             move |e, t| {
                 let way = if small { 10. } else { 70. };
-                if leaving { e.opacity(1. - t).top(px(way * 0.5 * t)) } else { e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)) }
+                match (leaving, tall) {
+                    (true, _) => e.opacity(1. - t).top(px(way * 0.5 * t)),
+                    (_, true) => e.top(relative(1. - t)),
+                    _ => e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)),
+                }
             },
         )
 }
