@@ -3,6 +3,7 @@
 use crate::day;
 use crate::dust::{self, Tide};
 use crate::keep::{Keep, Look, Pin, Plan};
+use crate::looks::{Element, Knob, Steps};
 use crate::sys::{self, Event, Pixels, Tx, apps, audio, desk, files, icons, keys, media, stats, tray};
 use crate::ui::shots::Shelf;
 use gpui::*;
@@ -106,6 +107,20 @@ pub struct Hub {
     pub colour: Option<[u8; 3]>,
 
     pub open: Option<Open>,
+    /// Width and height of the screen it is on, in points.
+    pub screen: (f32, f32),
+    /// What the editor shows, and what the pointer is over while it is open.
+    pub picked: Element,
+    pub pointed: Option<Element>,
+    /// What the bar leaves out because it is full.
+    pub crowded: Vec<Element>,
+    pub steps: Steps,
+    /// When the look was last changed by hand, and who waits for that hand to rest.
+    shaped: Instant,
+    resting: Option<Task<()>>,
+    held: bool,
+    /// What the icons were made for.
+    made: icons::Sizes,
     /// The Windows taskbar is shown for a moment, and the bar is not.
     pub revealed: bool,
 
@@ -120,7 +135,8 @@ pub struct Hub {
 
 /// The two sizes in which programs show their icon.
 fn sizes(look: &Look, scale: f32) -> icons::Sizes {
-    icons::Sizes((look.icon() * scale).round() as u32, (48.0 * scale).round() as u32)
+    // Lifted by the pointer, an icon of the bar takes the big one.
+    icons::Sizes((look.icon() * scale).round() as u32, ((look.icon() * 1.17).max(48.0) * scale).round() as u32)
 }
 
 fn paint(p: &Pixels) -> Arc<RenderImage> {
@@ -158,6 +174,15 @@ impl Hub {
             notice: None,
             colour: None,
             open: None,
+            screen: (1920.0, 1080.0),
+            picked: Element::Bar,
+            pointed: None,
+            crowded: vec![],
+            steps: Steps::default(),
+            shaped: Instant::now(),
+            resting: None,
+            held: false,
+            made: sizes(&keep.look, scale),
             revealed: false,
             // Nobody listens in the demo, so its buttons cannot change anything.
             audio: if demo { mpsc::channel().0 } else { audio::start(tx.clone()) },
@@ -169,7 +194,8 @@ impl Hub {
             tx: tx.clone(),
             keep,
         };
-        hub.apply_look();
+        desk::HIGH.store(hub.keep.look.high() as u32, std::sync::atomic::Ordering::SeqCst);
+        hub.apply_look(cx);
         if demo {
             crate::demo::fill(&mut hub, cx);
         } else {
@@ -212,7 +238,9 @@ impl Hub {
         .detach();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                // Right after the clock moved on, so that no second is left out.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                cx.background_executor().timer(Duration::from_millis(1010 - now.subsec_millis() as u64)).await;
                 if this.update(cx, |this, cx| this.second(cx)).is_err() {
                     return;
                 }
@@ -237,21 +265,120 @@ impl Hub {
         Tide::DRIFT.as_millis() as u64
     }
 
-    /// Puts the sizes where everyone can see them.
-    fn apply_look(&self) {
-        let l = &self.keep.look;
-        desk::HIGH.store(l.high() as u32, std::sync::atomic::Ordering::SeqCst);
+    /// Puts what changed where everyone can see it. Cheap enough for every step of a hand.
+    fn apply_look(&self, cx: &mut Context<Self>) {
+        let l = self.keep.look;
         crate::ui::TEXT_SIZE.store((l.text() * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::ui::paint_all(l.colour);
+        self.tide.update(cx, |t, cx| {
+            t.shape(l.sea().0, l.sea().1);
+            cx.notify();
+        });
     }
 
+    /// Changes the look for good, without a way back. For what is no matter of taste.
     pub fn set_look(&mut self, f: impl FnOnce(&mut Look), cx: &mut Context<Self>) {
-        let before = self.keep.look.icon();
         f(&mut self.keep.look);
-        self.apply_look();
+        self.apply_look(cx);
+        self.settle(cx);
+        cx.notify();
+    }
+
+    /// Changes the look under someone's hand. It shows at once, and everything slow waits
+    /// until the hand rests.
+    pub fn shape(&mut self, f: impl FnOnce(&mut Look), cx: &mut Context<Self>) {
+        let before = self.keep.look;
+        f(&mut self.keep.look);
+        if self.keep.look == before {
+            return;
+        }
+        self.steps.change(before);
+        self.apply_look(cx);
+        self.shaped = Instant::now();
+        if self.resting.is_none() {
+            self.resting = Some(cx.spawn(async move |this, cx| {
+                let mut left = Self::REST;
+                loop {
+                    cx.background_executor().timer(left).await;
+                    let next = this.update(cx, |this, cx| {
+                        let left = Self::REST.saturating_sub(this.shaped.elapsed());
+                        if left.is_zero() {
+                            this.settle(cx);
+                            this.resting = None;
+                            cx.notify();
+                        }
+                        left
+                    });
+                    match next {
+                        Ok(l) if !l.is_zero() => left = l,
+                        _ => return,
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// How long a hand has to rest until the slow things follow.
+    const REST: Duration = Duration::from_millis(200);
+
+    /// One size, by hand.
+    pub fn turn(&mut self, k: Knob, v: f32, cx: &mut Context<Self>) {
+        self.shape(|l| l.set(k, v), cx);
+    }
+
+    /// One size, a few steps up or down.
+    pub fn nudge(&mut self, k: Knob, steps: f32, cx: &mut Context<Self>) {
+        let (now, step) = (self.keep.look.get(k), k.about().step);
+        // To the next whole step, wherever a slider left it.
+        let next = if steps > 0.0 { (now / step + 0.01).floor() + steps } else { (now / step - 0.01).ceil() + steps };
+        self.turn(k, next * step, cx);
+    }
+
+    /// Everything at once. Measured from where the hand began, so that nothing drifts.
+    pub fn resize_all(&mut self, whole: f32, cx: &mut Context<Self>) {
+        let base = self.steps.base().unwrap_or(self.keep.look);
+        self.shape(|l| *l = base.resized(whole), cx);
+    }
+
+    /// A hand took a slider, or let it go.
+    pub fn hold(&mut self, on: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.held, on) != on {
+            // Whatever was done before is a step of its own.
+            self.steps.rest(&self.keep.look);
+            if !on {
+                self.resting = None;
+                self.settle(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The last change is taken back, or done again.
+    pub fn step_back(&mut self, back: bool, cx: &mut Context<Self>) {
+        let now = self.keep.look;
+        if let Some(l) = if back { self.steps.undo(&now) } else { self.steps.redo(&now) } {
+            self.resting = None;
+            self.set_look(|to| *to = l, cx);
+        }
+    }
+
+    /// The slow part of a new look: room on the screen, sharp icons and the file.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if !self.held {
+            self.steps.rest(&self.keep.look);
+        }
+        desk::HIGH.store(self.keep.look.high() as u32, std::sync::atomic::Ordering::SeqCst);
+        // A picture that was stretched while the bar grew is drawn once more.
+        self.tide.update(cx, |t, cx| {
+            t.step += 1;
+            cx.notify();
+        });
         self.save();
-        if self.keep.look.icon() != before {
+        let made = sizes(&self.keep.look, self.scale);
+        if std::mem::replace(&mut self.made, made) != made {
             // Sharp only at the size they were made for.
-            self.painter = icons::start(self.tx.clone(), sizes(&self.keep.look, self.scale));
+            self.painter = icons::start(self.tx.clone(), made);
             self.asked.borrow_mut().clear();
             let known: Vec<_> = self.groups().into_iter().map(|g| (g.id, g.open)).collect();
             for (id, open) in known {
@@ -265,7 +392,52 @@ impl Hub {
                 cx.drop_image(b, None);
             }
         }
+    }
+
+    /// The pointer is over an element, on the bar or in the list of the editor.
+    pub fn point(&mut self, e: Element, on: bool, cx: &mut Context<Self>) {
+        let next = if on { Some(e) } else { self.pointed.filter(|p| *p != e) };
+        if std::mem::replace(&mut self.pointed, next) != next {
+            cx.notify();
+        }
+    }
+
+    pub fn pick(&mut self, e: Element, cx: &mut Context<Self>) {
+        self.picked = e;
         cx.notify();
+    }
+
+    /// Whether the bar is being shaped, so that a click on it chooses instead of starting something.
+    pub fn editing(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.panel == Panel::Look)
+    }
+
+    /// Width and height that a panel can take above the bar.
+    fn room(&self) -> (f32, f32) {
+        (self.screen.0 - 20., self.screen.1 - self.keep.look.high().max(48.) - 20.)
+    }
+
+    /// Width and height of the start menu, as far as the screen allows.
+    pub fn menu(&self) -> (f32, f32) {
+        let (l, room) = (&self.keep.look, self.room());
+        (l.get(Knob::MenuWide).min(room.0), l.get(Knob::MenuHigh).min(room.1))
+    }
+
+    /// How much larger the contents of a panel are than normal, as far as the screen allows.
+    pub fn zoom(&self, panel: &Panel) -> f32 {
+        let (k, size) = match panel {
+            Panel::Start => (Knob::Menu, (530., 0.1)),
+            Panel::Day => (Knob::Day, crate::ui::day::SIZE),
+            Panel::Song => (Knob::Day, crate::ui::song::SIZE),
+            Panel::Quick => (Knob::Quick, crate::ui::quick::SIZE),
+            _ => return 1.,
+        };
+        let k = self.keep.look.get(k) / 100.;
+        if *panel == Panel::Start {
+            return k.min(self.menu().0 / size.0);
+        }
+        let room = self.room();
+        k.min((room.0 / size.0).min(room.1 / size.1).max(1.))
     }
 
     fn hear(&mut self, e: Event, cx: &mut Context<Self>) {
@@ -370,7 +542,9 @@ impl Hub {
         if !self.demo {
             self.clock = stats::clock();
         }
-        let mut news = before[..5] != self.clock[..5];
+        // Seconds only matter to those who asked for them.
+        let shown = if self.keep.look.seconds { 6 } else { 5 };
+        let mut news = before[..shown] != self.clock[..shown];
         if let Some(t) = &self.timer {
             news = true;
             if t.left() <= 0.0 {

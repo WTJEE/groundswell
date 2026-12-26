@@ -210,11 +210,20 @@ fn ask_for_room(h: isize, s: &Screen) {
 }
 
 /// Keeps the part of the bar free that is higher than the Windows taskbar, so that no
-/// window ends up behind it. Windows does this for every bar that asks.
+/// window ends up behind it. Windows does this for every bar that asks. A bar that has room
+/// already and asks again gets the new room in place of the old.
 pub fn reserve(h: isize, s: &Screen) {
-    if s.more > 0 && !TRIAL.load(SeqCst) {
-        KEPT.lock().unwrap().push((h, *s));
+    if TRIAL.load(SeqCst) {
+        return;
+    }
+    let mut kept = KEPT.lock().unwrap();
+    let before = kept.len();
+    kept.retain(|k| k.0 != h);
+    if s.more > 0 {
+        kept.push((h, *s));
         ask_for_room(h, s);
+    } else if kept.len() < before {
+        tell_guard(h.to_string());
     }
 }
 
@@ -284,7 +293,7 @@ pub fn screens() -> Vec<Screen> {
         }
     }
     if TRIAL.load(SeqCst) {
-        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1080 - HIGH.load(SeqCst) as i32, more: 0, main: true }];
+        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1080 - HIGH.load(SeqCst) as i32, more: HIGH.load(SeqCst) as i32, main: true }];
     }
     let mut out: Vec<Screen> = vec![];
     unsafe { _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };

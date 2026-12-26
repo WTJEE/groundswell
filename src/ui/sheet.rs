@@ -77,7 +77,7 @@ pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App)
         Panel::Start => cx.new(|cx| start::Start::new(hub, window, cx)).into(),
         Panel::Quick => cx.new(|cx| quick::Quick::new(hub, window, cx)).into(),
         Panel::Day => cx.new(|cx| day::Day::new(hub, window, cx)).into(),
-        Panel::Look => cx.new(|cx| look::Looks::new(hub, cx)).into(),
+        Panel::Look => cx.new(|cx| look::Looks::new(hub, window, cx)).into(),
         Panel::Shots => cx.new(|cx| shots::Album::new(hub, window, cx)).into(),
         Panel::Song => cx.new(|cx| song::Player::new(hub, true, cx)).into(),
         Panel::Menu(target) => cx.new(|cx| menu::Menu::new(hub, target, window, cx)).into(),
@@ -86,13 +86,14 @@ pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App)
 }
 
 pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
+    let grown = |(w, h): (f32, f32)| (w * hub.zoom(panel), h * hub.zoom(panel));
     match panel {
-        Panel::Start => start::SIZE,
-        Panel::Quick => quick::SIZE,
-        Panel::Day => day::SIZE,
-        Panel::Look => look::SIZE,
+        Panel::Start => hub.menu(),
+        Panel::Quick => grown(quick::SIZE),
+        Panel::Day => grown(day::SIZE),
+        Panel::Look => look::size(hub),
+        Panel::Song => grown(song::SIZE),
         Panel::Shots => shots::SIZE,
-        Panel::Song => song::SIZE,
         Panel::Menu(target) => menu::size(hub, target),
         Panel::Peek(id) => peek::size(hub, id),
     }
@@ -109,7 +110,7 @@ pub struct Shape {
 }
 
 pub fn shape(panel: &Panel) -> Shape {
-    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look | Panel::Shots), tall: matches!(panel, Panel::Start) }
+    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Shots), tall: matches!(panel, Panel::Start) }
 }
 
 /// How long a panel takes to leave.
@@ -221,10 +222,12 @@ pub fn toggle(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut 
 /// Left, top, width and height of the window for a panel, in pixels of the screen.
 fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
     let (w, h) = measure(hub, panel);
-    let (w, h) = ((w + 2. * MARGIN) * s.scale, ((h + MARGIN + GAP / 2.) * s.scale).min((s.top - s.all[1]) as f32));
+    // The editor leaves room for the bar to grow.
+    let floor = if *panel == Panel::Look { s.top.min(s.all[3] - (look::LIFT * s.scale) as i32) } else { s.top };
+    let (w, h) = ((w + 2. * MARGIN) * s.scale, ((h + MARGIN + GAP / 2.) * s.scale).min((floor - s.all[1]) as f32));
     let (gap, margin) = (GAP * s.scale, MARGIN * s.scale);
     let (left, right) = (s.all[0] as f32 + gap - margin, s.all[2] as f32 - gap + margin - w);
-    let top = (s.top as f32 - h).max(s.all[1] as f32);
+    let top = (floor as f32 - h).max(s.all[1] as f32);
     [(x - w / 2.).clamp(left, right.max(left)) as i32, top as i32, w as i32, h as i32]
 }
 
@@ -246,6 +249,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
     }
     let screens = desk::screens();
     let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
+    hub.update(cx, |h, _| h.screen = ((s.all[2] - s.all[0]) as f32 / s.scale, (s.all[3] - s.all[1]) as f32 / s.scale));
     let spot = spot(hub.read(cx), &panel, x, s);
     let shape = shape(&panel);
     let focus = !matches!(panel, Panel::Peek(_) | Panel::Song) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);

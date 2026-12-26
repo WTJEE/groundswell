@@ -33,6 +33,9 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "close" => (false, r#"<path d="m6.500 6.500 11 11M17.500 6.500l-11 11"/>"#),
         "min" => (false, r#"<path d="M6 12.500h12"/>"#),
         "max" => (false, r#"<rect x="6.500" y="6.500" width="11" height="11" rx="1.800"/>"#),
+        "bar" => (false, r#"<rect x="3.500" y="8" width="17" height="8" rx="2.500"/><path d="M7 12h.01M10.500 12h.01M17 12h-3"/>"#),
+        "undo" => (false, r#"<path d="M8.500 5.500 4.500 9.500l4 4M4.500 9.500H14a5 5 0 0 1 0 10h-4"/>"#),
+        "redo" => (false, r#"<path d="m15.500 5.500 4 4-4 4M19.500 9.500H10a5 5 0 0 0 0 10h4"/>"#),
         "back" => (false, r#"<path d="M14.500 5.500 8 12l6.500 6.500"/>"#),
         "down" => (false, r#"<path d="M5.500 9.500 12 16l6.500-6.500"/>"#),
         "expand" => (false, r#"<path d="M5.500 14.500 12 8l6.500 6.500"/>"#),
@@ -87,10 +90,14 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "cut" => (false, r#"<circle cx="7" cy="17" r="2.500"/><circle cx="17" cy="17" r="2.500"/><path d="M8.500 15 16 4.500M15.500 15 8 4.500"/>"#),
         "paste" => (false, r#"<rect x="5.500" y="5.500" width="13" height="14.500" rx="2"/><path d="M9.500 7V4.300h5V7zM9 12h6M9 15.500h4"/>"#),
         "info" => (false, r#"<circle cx="12" cy="12" r="8.200"/><path d="M12 11.300v4.700M12 8.200h.01"/>"#),
-        "undo" => (false, r#"<path d="M8.500 5 4.500 9l4 4M5 9h9a5 5 0 0 1 0 10H9.500"/>"#),
         "refresh" => (false, r#"<path d="M19 12a7 7 0 1 1-2.100-5M19.500 4v4h-4"/>"#),
         "new-folder" => (false, r#"<path d="M20.200 11V9.400a1.700 1.700 0 0 0-1.700-1.700h-7L9.500 5.300h-4A1.700 1.700 0 0 0 3.800 7v10.300A1.700 1.700 0 0 0 5.500 19H12M17.500 14.500v6M14.500 17.500h6"/>"#),
-        "outside" => (false, r#"<path d="M13.500 4.500h6v6M19.500 4.500l-8 8M10 6H6.500a2 2 0 0 0-2 2v9.500a2 2 0 0 0 2 2H16a2 2 0 0 0 2-2V14"/>"#),
+        "photo" => (false, r#"<rect x="4" y="5" width="16" height="14" rx="2.200"/><circle cx="9" cy="10" r="1.500"/><path d="m4.500 17 4.700-4 3.300 2.700 3-2.700 4.300 3.700"/>"#),
+        "memory" => (false, r#"<path d="M4 7.500h16v8.500H4zM7 16v2.500M10.300 16v2.500M13.700 16v2.500M17 16v2.500"/><path d="M8 10.500v2.500M12 10.500v2.500M16 10.500v2.500"/>"#),
+        "outside" => (false, r#"<path d="M13.500 4.500h6v6M19.500 4.500l-8 8M10 5.500H6.500a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V14"/>"#),
+        "leaf" => (false, r#"<path d="M19.500 4.500C11 4.500 5.500 8 5.500 13.500c0 3 2 5 5 5 6 0 9-5.500 9-14zM4.500 20c2-4.500 5-7.500 9-9.500"/>"#),
+        "drive" => (false, r#"<rect x="3.800" y="7" width="16.400" height="10" rx="2.200"/><path d="M7.300 12h5M16.500 12h.1"/>"#),
+        "broom" => (false, r#"<path d="M19.500 4.500 13 11M10.300 9.300l4.400 4.400c-1 3.600-3.700 5.800-7.700 6.300l-3-3c.5-4 2.700-6.700 6.300-7.700zM7.500 13.500l3 3"/>"#),
         _ => return None,
     })
 }
@@ -109,5 +116,5 @@ impl AssetSource for Icons {
 }
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
-    svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(color)
+    svg().path(format!("icons/{name}.svg")).size(super::grown(size)).flex_none().text_color(color)
 }

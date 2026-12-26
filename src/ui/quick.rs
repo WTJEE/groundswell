@@ -1,7 +1,8 @@
 //! Quick settings: network, sound, light, and the small helpers of Windows.
 
+use super::grown as px;
 use super::*;
-use crate::hub::Hub;
+use crate::hub::{Hub, Panel};
 use crate::sys::{audio, desk};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -401,6 +402,7 @@ impl Quick {
 
 impl Render for Quick {
     fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let _zoom = zoom(self.hub.read(cx).zoom(&Panel::Quick));
         let root = div().w_full().p(px(PAD));
         if self.outputs {
             return root.child(self.output_list(cx));

@@ -4,7 +4,7 @@
 use super::quick::after_close;
 use super::*;
 use crate::hub::{Hub, Panel};
-use crate::keep::Shots as Conf;
+use crate::keep::{Look, Shots as Conf};
 use crate::sys::drag::{self, Pull};
 use crate::sys::shots::{Ask, Do, News, Shot, TILE};
 use crate::sys::{Pixels as Bytes, dib};
@@ -241,18 +241,21 @@ fn whole(p: Arc<RenderImage>, s: Size<Pixels>) -> Canvas<()> {
     })
 }
 
-/// The newest picture on the bar. `ground` is what everything on the bar stands on, `inner`
-/// how high that is.
-pub fn pill(ground: Div, inner: f32, monitor: isize, left: f32, scale: f32, hand: &Hand, hub: &Entity<Hub>, cx: &App) -> Option<AnyElement> {
+/// The newest picture on the bar, and how much room it takes. `ground` is what everything on
+/// the bar stands on. While its size changes, no picture is made for it.
+pub fn pill(ground: Div, look: &Look, changing: bool, monitor: isize, left: f32, scale: f32, hand: &Hand, hub: &Entity<Hub>, cx: &App) -> Option<(AnyElement, f32)> {
     let h = hub.read(cx);
     let w = h.shots.waiting.as_ref()?;
     let shot = h.shots.all.iter().find(|s| s.id == w.id)?;
-    let high = inner - 10.;
+    let (inner, unit, high) = (look.inner(), look.unit(), look.shot());
     let wide = (high * 1.6).round();
-    h.shots.ask.small((wide * scale).round() as u32, (high * scale).round() as u32);
+    let text = 13.75 * unit;
+    if !changing {
+        h.shots.ask.small((wide * scale).round() as u32, (high * scale).round() as u32);
+    }
     let open = h.open.as_ref().is_some_and(|o| o.panel == Panel::Shots && o.monitor == monitor);
     let many = w.count > 1;
-    let full = wide + 12. + if many { 11. + f32::from(pt(8.)) * w.count.to_string().len() as f32 } else { 0. };
+    let full = wide + 10. * unit + 2. + if many { 11. * unit + text * 0.64 * w.count.to_string().len() as f32 } else { 0. };
     let (first, leaving, id) = (w.first, w.leaving, w.id as usize);
     let (over, click) = (hub.clone(), hub.clone());
 
@@ -267,16 +270,16 @@ pub fn pill(ground: Div, inner: f32, monitor: isize, left: f32, scale: f32, hand
     let body = div()
         .id("shot")
         .h(px(inner - 6.))
-        .px(px(5.))
+        .px(px(5. * unit))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .rounded(px(9.))
+        .gap(px(8. * unit))
+        .rounded(px(look.corner(inner - 6.).min(9. * unit)))
         .cursor_pointer()
         .when(open, |s| s.bg(ink(0.12)))
         .hover(|s| s.bg(ink(0.10)))
         .child(div().relative().flex_none().w(px(wide)).h(px(high)).children(behind).child(picture))
-        .children(many.then(|| div().text_size(pt(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(w.count.to_string())))
+        .children(many.then(|| div().text_size(px(text)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(w.count.to_string())))
         .on_click(move |e: &ClickEvent, _, cx| toggle(&click, Panel::Shots, left + f32::from(e.position().x) * scale, monitor, cx))
         .on_hover(move |on: &bool, _, cx| {
             over.update(cx, |h, _| {
@@ -286,13 +289,14 @@ pub fn pill(ground: Div, inner: f32, monitor: isize, left: f32, scale: f32, hand
             });
         });
     let pill = ground.relative().overflow_hidden().child(body).child(handle(hand, hub, shot.path.clone()));
-    Some(if leaving {
+    let pill = if leaving {
         pill.with_animation(("shot-out", id), Animation::new(Duration::from_millis(220)).with_easing(ease_in_out), move |e, t| e.w(px(full * (1. - t))).opacity(1. - t)).into_any_element()
     } else if first {
         pill.with_animation(("shot-room", id), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), move |e, t| e.w(px(full * t))).into_any_element()
     } else {
         pill.w(px(full)).into_any_element()
-    })
+    };
+    Some((pill, full))
 }
 
 #[derive(Clone, Copy, PartialEq)]

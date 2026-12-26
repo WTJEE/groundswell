@@ -1,8 +1,11 @@
 //! What Groundswell remembers: one readable file.
 
-use crate::sys::apps::App;
+pub use crate::looks::Look;
+use crate::sys::{apps::App, thread};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
@@ -67,50 +70,6 @@ impl Default for Shots {
     }
 }
 
-/// How the bar looks. Sizes are 0, 1 or 2.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Look {
-    pub bar: u8,
-    pub icons: u8,
-    pub text: u8,
-    /// Never, with music, or always.
-    pub waves: u8,
-    /// Programs beside the start button instead of in the middle.
-    pub left: bool,
-    /// Processor and memory.
-    pub load: bool,
-    pub song: bool,
-    /// The small icons of programs in the background are unfolded.
-    pub tray: bool,
-}
-
-impl Default for Look {
-    fn default() -> Self {
-        Self { bar: 1, icons: 1, text: 1, waves: 2, left: false, load: true, song: true, tray: false }
-    }
-}
-
-impl Look {
-    fn of(sizes: [f32; 3], n: u8) -> f32 {
-        sizes[n.min(2) as usize]
-    }
-
-    /// Height of the bar in points.
-    pub fn high(&self) -> f32 {
-        Self::of([40., 48., 56.], self.bar)
-    }
-
-    /// Icons grow with the bar.
-    pub fn icon(&self) -> f32 {
-        (self.high() * Self::of([0.46, 0.54, 0.64], self.icons)).round()
-    }
-
-    pub fn text(&self) -> f32 {
-        Self::of([1., 1.1, 1.22], self.text)
-    }
-}
-
 impl Default for Keep {
     fn default() -> Self {
         Self { pins: None, tasks: vec![], plans: vec![], win_key: true, look: Look::default(), shots: Shots::default() }
@@ -144,7 +103,20 @@ impl Keep {
         })
     }
 
+    /// Hands the file to a thread of its own, because a disk can take its time.
     pub fn save(&self) {
+        _ = writer().send(Job::Write(Box::new(self.clone())));
+    }
+
+    /// Waits until everything is written. For the end of the program.
+    pub fn finish() {
+        let (tx, rx) = mpsc::channel();
+        if writer().send(Job::Tell(tx)).is_ok() {
+            _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    fn write(&self) {
         let Some(path) = file() else { return };
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {
@@ -157,6 +129,59 @@ impl Keep {
         };
         if let Err(e) = write() {
             eprintln!("{}: {e}", path.display());
+        }
+    }
+}
+
+enum Job {
+    Write(Box<Keep>),
+    Tell(mpsc::Sender<()>),
+}
+
+/// The one thread that writes, so that an older state never replaces a newer one.
+fn writer() -> &'static mpsc::Sender<Job> {
+    static WRITER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        thread("keep", move || {
+            while let Ok(first) = rx.recv() {
+                let (mut last, mut waiting) = (None, vec![]);
+                // Of all that piled up only the latest counts.
+                for job in std::iter::once(first).chain(rx.try_iter()) {
+                    match job {
+                        Job::Write(k) => last = Some(k),
+                        Job::Tell(t) => waiting.push(t),
+                    }
+                }
+                if let Some(k) = last {
+                    k.write();
+                }
+                waiting.into_iter().for_each(|t| _ = t.send(()));
+            }
+        });
+        tx
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Keep, Look};
+
+    #[test]
+    fn a_file_from_before_keeps_everything() {
+        let old = r#"{"pins":[{"id":"a","name":"A","open":"a.exe"}],"tasks":[{"text":"x"}],"plans":[],"win_key":false,"look":{"bar":2,"icons":0,"text":1,"waves":1,"left":true,"load":false,"song":true,"tray":true}}"#;
+        let k: Keep = serde_json::from_str(old).unwrap();
+        assert!(!k.win_key && k.pins.as_ref().unwrap().len() == 1 && k.tasks.len() == 1);
+        assert!(k.look.left && !k.look.load && k.look.tray && k.look.waves == 1 && k.look.high() == 56.);
+        // And once more in its new form.
+        assert_eq!(serde_json::from_slice::<Keep>(&serde_json::to_vec(&k).unwrap()).unwrap(), k);
+    }
+
+    #[test]
+    fn a_broken_look_costs_nothing_else() {
+        for look in ["7", "null", "[]", r#""big""#, r#"{"size":5}"#, r#"{"bar":"x","waves":-1}"#] {
+            let k: Keep = serde_json::from_str(&format!(r#"{{"win_key":false,"look":{look}}}"#)).unwrap();
+            assert!(!k.win_key && k.look == Look::default(), "{look}");
         }
     }
 }

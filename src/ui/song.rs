@@ -2,10 +2,11 @@
 //! day, and a card of its own above the song on the bar.
 
 use super::quick::grip;
+use super::grown as px;
 use super::*;
 use crate::day::short;
 use crate::dust;
-use crate::hub::Hub;
+use crate::hub::{Hub, Panel};
 use crate::sys::media;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -65,12 +66,13 @@ impl Player {
     fn player(&mut self, scale: f32, cx: &mut Context<Self>) -> Option<Div> {
         let side = self.side;
         let hub = self.hub.read(cx);
+        let k = hub.zoom(&if self.alone { Panel::Song } else { Panel::Day });
         let m = hub.media.as_ref()?;
         let (title, artist, playing, length) = (m.title.clone(), m.artist.clone(), m.playing, m.length);
         let at = self.seek.map_or(m.now(), |s| s as f64 * length);
         let picture = match hub.cover.clone() {
             Some(c) => c,
-            None => self.record.get_or_insert_with(|| dust::record(side, scale, 0.)).clone(),
+            None => self.record.get_or_insert_with(|| dust::record(side, scale * k, 0.)).clone(),
         };
         let part = if length > 0. { (at / length) as f32 } else { 0. };
         let send = |id: &'static str, symbol: &str, size: f32, order: fn() -> media::Do| {
@@ -93,7 +95,7 @@ impl Player {
             .gap(px(9.))
             .text_size(pt(11.))
             .text_color(ink(SOFT))
-            .child(div().w(px(32.)).flex_none().child(short(at)))
+            .child(div().w(px(32.)).flex_none().whitespace_nowrap().child(short(at)))
             .child(
                 div()
                     .id("seek")
@@ -106,7 +108,7 @@ impl Player {
                     .child(div().absolute().left(relative(part)).ml(px(-5.)).top(px(3.)).size(px(10.)).rounded_full().bg(white()))
                     .child(grip(&self.held, &cx.entity(), Self::drag)),
             )
-            .child(div().w(px(32.)).flex_none().text_right().child(short(length)));
+            .child(div().w(px(32.)).flex_none().whitespace_nowrap().text_right().child(short(length)));
         Some(
             div()
                 .h(px(side))
@@ -149,6 +151,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _zoom = zoom(self.hub.read(cx).zoom(&if self.alone { Panel::Song } else { Panel::Day }));
         let edge = if self.alone { EDGE } else { 12. };
         let player = self.player(window.scale_factor(), cx);
         div().w_full().p(px(edge)).text_color(ink(TEXT)).children(player)

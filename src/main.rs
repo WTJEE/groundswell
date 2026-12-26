@@ -6,6 +6,7 @@ mod demo;
 mod dust;
 mod hub;
 mod keep;
+mod looks;
 mod sys;
 mod ui;
 
@@ -17,6 +18,7 @@ use sys::desk::{self, Screen};
 use ui::bar::Bar;
 use ui::sheet;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -34,13 +36,16 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--guard", pid] => return pid.parse().map(desk::guard).unwrap_or(()),
         ["--restore"] => return desk::taskbar(true),
-        ["--stage", ..] => return run(move |cx| stage(args.get(1).map_or("", String::as_str), cx)),
+        ["--stage", ..] => return run(move |cx| stage(&args[1..], cx)),
         ["--trial"] => {
             desk::TRIAL.store(true, std::sync::atomic::Ordering::SeqCst);
             return run(bars);
         }
         [word @ ("--files" | "--tasks" | "--clean"), ..] => {
             let (word, rest) = (word.to_string(), args[1..].iter().filter(|a| *a != "--demo").cloned().collect());
+            if !app::demo() {
+                ui::paint_all(keep::Keep::load().look.colour);
+            }
             return run(move |cx| app::main(&word, rest, cx));
         }
         _ => {}
@@ -57,6 +62,7 @@ fn main() {
         return eprintln!("The guard did not start: {e}");
     }
     run(bars);
+    keep::Keep::finish();
     desk::release_all();
     desk::taskbar(true);
 }
@@ -70,22 +76,23 @@ fn run(f: impl FnOnce(&mut App) + 'static) {
     });
 }
 
-fn stage(show: &str, cx: &mut App) {
+fn stage(args: &[String], cx: &mut App) {
     let hub = cx.new(|cx| Hub::new(true, 1.0, cx));
-    let show = show.to_string();
+    let scene = ui::stage::Scene::read(args, &hub, cx);
+    let (w, h) = hub.read(cx).screen;
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-4000.), px(100.)), size(px(1920.), px(1080.))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-4000.), px(100.)), size(px(w), px(h))))),
         titlebar: Some(TitlebarOptions { title: Some("Groundswell stage".into()), appears_transparent: true, ..Default::default() }),
         focus: false,
         show: false,
         ..Default::default()
     };
-    let window = cx.open_window(options, move |window, cx| cx.new(|cx| ui::stage::Stage::new(hub, &show, window, cx)));
+    let window = cx.open_window(options, move |window, cx| cx.new(|cx| ui::stage::Stage::new(hub, scene, window, cx)));
     cx.spawn(async move |cx| {
         // Far away from every screen, so that nobody is disturbed.
         let window = window.await?;
-        if let Some(h) = cx.update(|cx| sheet::settle(window, true, cx)) {
-            unsafe { _ = SetWindowPos(h, None, -9000, 100, 1936, 1088, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER) };
+        if let Some(at) = cx.update(|cx| sheet::settle(window, true, cx)) {
+            unsafe { _ = SetWindowPos(at, None, -9000, 100, w as i32 + 16, h as i32 + 8, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER) };
         }
         anyhow::Ok(())
     })
@@ -113,7 +120,11 @@ fn bars(cx: &mut App) {
     // A film gets its screen for itself.
     let me = all.clone();
     let mut high = desk::HIGH.load(std::sync::atomic::Ordering::SeqCst);
+    let mut editing = false;
     cx.observe(&hub, move |hub, cx| {
+        if std::mem::replace(&mut editing, hub.read(cx).editing()) != editing {
+            stand(&me, &hub, &[], cx);
+        }
         if std::mem::replace(&mut high, desk::HIGH.load(std::sync::atomic::Ordering::SeqCst)) != high {
             arrange(&me, &hub, cx);
         }
@@ -143,14 +154,25 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     if screens.is_empty() || all.read(cx).screens == screens {
         return;
     }
-    // Who tries another size wants to go on trying.
-    let looking = hub.read(cx).open.clone().filter(|o| o.panel == hub::Panel::Look);
+    let same = |a: &Screen, b: &Screen| (a.monitor, a.all, a.scale, a.main) == (b.monitor, b.all, b.scale, b.main);
+    let before = &all.read(cx).screens;
+    if before.len() == screens.len() && before.iter().zip(&screens).all(|(a, b)| same(a, b)) {
+        // Only the height is another one, so the bars stay and stretch.
+        let moved = all.update(cx, |a, _| {
+            a.screens = screens;
+            let mut moved = vec![];
+            for (s, _) in &mut a.open {
+                if let Some(new) = a.screens.iter().find(|n| n.monitor == s.monitor && *n != s) {
+                    *s = *new;
+                    moved.push(s.monitor);
+                }
+            }
+            moved
+        });
+        return stand(all, hub, &moved, cx);
+    }
     sheet::close(hub, cx);
     desk::release_all();
-    if let Some(o) = looking {
-        let hub = hub.clone();
-        cx.defer(move |cx| ui::toggle(&hub, o.panel, o.x, o.monitor, cx));
-    }
     for (_, old) in all.update(cx, |a, _| {
         a.screens = screens.clone();
         a.hidden.clear();
@@ -178,23 +200,56 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
             };
             let at = cx.update(|cx| {
                 let wanted = all.update(cx, |a, _| {
-                    let wanted = a.screens.contains(&s);
-                    if wanted {
-                        a.open.push((s, window));
-                    }
-                    wanted
+                    // Its height may have changed while the window was on its way.
+                    let now = a.screens.iter().find(|n| same(n, &s)).copied();
+                    a.open.extend(now.map(|s| (s, window)));
+                    now
                 });
-                sheet::settle(window, wanted, cx)
+                sheet::settle(window, wanted.is_some(), cx).zip(wanted)
             });
-            if let Some(at) = at {
-                sheet::place(at, s.all[0], s.top, w, h, false);
-                desk::reserve(at.0 as isize, &s);
+            if let Some((at, now)) = at {
+                sheet::place(at, now.all[0], now.top, w, now.all[3] - now.top, false);
+                desk::reserve(at.0 as isize, &now);
                 // Windows' own bar leaves once ours is there.
                 desk::taskbar(false);
+                if now != s {
+                    _ = window.update(cx, |bar, _, cx| bar.refit(now, cx));
+                }
             }
         })
         .detach();
     }
+}
+
+/// Puts the bars where they belong now. An edited bar gets a window as high as the highest
+/// bar, so that from then on it only has to be drawn anew while a hand changes its height.
+/// The bars in `moved` also ask for their new room on the screen.
+fn stand(all: &Entity<Bars>, hub: &Entity<Hub>, moved: &[isize], cx: &mut App) {
+    let editing = hub.read(cx).editing();
+    let mut places = vec![];
+    for (s, window) in all.read(cx).open.clone() {
+        let top = if editing { s.top.min(s.all[3] - (ui::look::LIFT * s.scale) as i32) } else { s.top };
+        let at = window.update(cx, |bar, window, cx| {
+            bar.refit(s, cx);
+            sheet::hwnd(window)
+        });
+        places.extend(at.ok().flatten().map(|h| (h, s, top)));
+    }
+    let moved = moved.to_vec();
+    // Moving a window makes GPUI ask for the app again, so that waits until it is free.
+    cx.spawn(async move |_| {
+        for (h, s, top) in places {
+            unsafe {
+                _ = SetWindowPos(HWND(h.0), None, s.all[0], top, s.all[2] - s.all[0], s.all[3] - top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                // Drawn right away, so that the bar is not seen in its old place within the new window.
+                _ = RedrawWindow(Some(HWND(h.0)), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+            if moved.contains(&s.monitor) {
+                desk::reserve(h.0 as isize, &s);
+            }
+        }
+    })
+    .detach();
 }
 
 fn veil(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {

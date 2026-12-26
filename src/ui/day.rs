@@ -3,9 +3,10 @@
 use super::input::{InputEvent, TextInput};
 use super::living::{Kind, Living};
 use super::quick::after_close;
+use super::grown as px;
 use super::*;
 use crate::day::{DAYS, MONTHS, appointment, date, days, short, span, weekday};
-use crate::hub::Hub;
+use crate::hub::{Hub, Panel};
 use crate::keep::Task;
 use std::time::Instant;
 
@@ -94,8 +95,9 @@ impl Day {
     pub fn new(hub: Entity<Hub>, _: &mut Window, cx: &mut Cx) -> Self {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
         let today = hub.read(cx).today();
+        let k = hub.read(cx).zoom(&Panel::Day);
         Self {
-            head: cx.new(|cx| Living::new(Kind::Head, HEAD, HEAD, cx)),
+            head: cx.new(|cx| Living::new(Kind::Head, HEAD * k, HEAD * k, cx)),
             song: cx.new(|cx| song::Player::new(hub.clone(), false, cx)),
             tab: Tab::Clipboard,
             chosen: today,
@@ -445,6 +447,7 @@ impl Day {
 
 impl Render for Day {
     fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let _zoom = zoom(self.hub.read(cx).zoom(&Panel::Day));
         let root = div().w_full().p(px(PAD)).flex().flex_col().gap(px(10.)).child(self.header(cx)).children(self.hub.read(cx).media.is_some().then(|| card().flex_none().child(self.song.clone()))).child(self.timer_row(cx));
         // The whole month takes the place of the lists, so that the panel does not outgrow the screen.
         let root = if self.whole_month { root } else { root.child(self.tabs(cx)).child(self.list(cx)) };

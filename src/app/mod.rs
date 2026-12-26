@@ -3,6 +3,7 @@
 
 pub mod clean;
 pub mod files;
+mod parts;
 pub mod tasks;
 
 use crate::sys::{apps, wide};
@@ -29,7 +30,7 @@ pub fn symbol(id: &str) -> Option<&'static str> {
 
 /// Their icon: the symbol on a tile.
 pub fn tile(symbol: &str, side: f32) -> Div {
-    div().size(px(side)).flex_none().flex().items_center().justify_center().rounded(px(side * 0.27)).bg(blue().opacity(0.20)).child(icon(symbol, side * 0.66, blue()))
+    div().size(grown(side)).flex_none().flex().items_center().justify_center().rounded(grown(side * 0.27)).bg(blue().opacity(0.20)).child(icon(symbol, side * 0.66, blue()))
 }
 
 /// Starts one of them if the address is theirs.
