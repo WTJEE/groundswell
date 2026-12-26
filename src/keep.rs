@@ -44,13 +44,56 @@ pub struct Keep {
     pub plans: Vec<Plan>,
     /// The Windows key opens the menu.
     pub win_key: bool,
-    /// Waves of dust between the parts of the bar.
-    pub dust: bool,
+    pub look: Look,
+}
+
+/// How the bar looks. Sizes are 0, 1 or 2.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub bar: u8,
+    pub icons: u8,
+    pub text: u8,
+    /// Never, with music, or always.
+    pub waves: u8,
+    /// Programs beside the start button instead of in the middle.
+    pub left: bool,
+    /// Processor and memory.
+    pub load: bool,
+    pub song: bool,
+    /// The small icons of programs in the background are unfolded.
+    pub tray: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { bar: 1, icons: 1, text: 1, waves: 2, left: false, load: true, song: true, tray: false }
+    }
+}
+
+impl Look {
+    fn of(sizes: [f32; 3], n: u8) -> f32 {
+        sizes[n.min(2) as usize]
+    }
+
+    /// Height of the bar in points.
+    pub fn high(&self) -> f32 {
+        Self::of([40., 48., 56.], self.bar)
+    }
+
+    /// Icons grow with the bar.
+    pub fn icon(&self) -> f32 {
+        (self.high() * Self::of([0.46, 0.54, 0.64], self.icons)).round()
+    }
+
+    pub fn text(&self) -> f32 {
+        Self::of([1., 1.1, 1.22], self.text)
+    }
 }
 
 impl Default for Keep {
     fn default() -> Self {
-        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, dust: true }
+        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, look: Look::default() }
     }
 }
 

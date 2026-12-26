@@ -14,7 +14,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const SIZE: (f32, f32) = (430., 790.);
+/// The most it may take. It is only as high as the day is full.
+pub const SIZE: (f32, f32) = (430., 830.);
+/// More lines than this are scrolled.
+const CLIPS: f32 = 5.;
+const PLANS: f32 = 3.;
 const HEAD: f32 = 150.;
 const COVER: f32 = 68.;
 const ROW: f32 = 36.;
@@ -83,7 +87,7 @@ fn field(symbol: &str, input: &Entity<TextInput>) -> Div {
         .flex_none()
         .items_center()
         .gap(px(10.))
-        .text_size(px(12.5))
+        .text_size(pt(12.5))
         .text_color(ink(TEXT))
         .cursor_text()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus.read(cx).focus.clone(), cx))
@@ -200,9 +204,9 @@ impl Day {
             .h(px(116.))
             .flex_none()
             .child(div().absolute().right(px(-2.)).top(px(-14.)).size(px(HEAD)).child(self.head.clone()))
-            .child(div().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(greeting))
+            .child(div().text_size(pt(19.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(greeting))
             .child(note(format!("{name}, {d} {}", MONTHS[m as usize - 1])).mt(px(1.)))
-            .child(div().mt(px(8.)).text_size(px(46.)).line_height(px(52.)).font_weight(FontWeight::BOLD).text_color(white()).child(format!("{hour}:{minute:02}")))
+            .child(div().mt(px(8.)).text_size(pt(46.)).line_height(px(52.)).font_weight(FontWeight::BOLD).text_color(white()).child(format!("{hour}:{minute:02}")))
     }
 
     fn drag(&mut self, at: f32, done: bool, cx: &mut Cx) {
@@ -248,7 +252,7 @@ impl Day {
             .flex()
             .items_center()
             .gap(px(9.))
-            .text_size(px(11.))
+            .text_size(pt(11.))
             .text_color(ink(SOFT))
             .child(div().w(px(32.)).flex_none().child(short(at)))
             .child(
@@ -290,7 +294,7 @@ impl Day {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(title))
+                                        .child(div().text_size(pt(14.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(title))
                                         .child(note(artist).truncate()),
                                 )
                                 .child(send("back", "prev", 30., || media::Do::Back))
@@ -309,8 +313,8 @@ impl Day {
             let left = t.left();
             let part = (left / t.length.as_secs_f64().max(1.)) as f32;
             return row
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(ink(SOFT)).child(t.label.clone()))
-                .child(div().mr(px(6.)).text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(short(left.ceil())))
+                .child(div().flex_1().min_w_0().truncate().text_size(pt(13.)).text_color(ink(SOFT)).child(t.label.clone()))
+                .child(div().mr(px(6.)).text_size(pt(17.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(short(left.ceil())))
                 .child(chip("stop", "Stop", false).on_click(cx.listener(|this, _, _, cx| this.hub.update(cx, |hub, cx| hub.stop_timer(cx)))))
                 .child(div().absolute().left_0().bottom_0().h(px(2.)).w(relative(part)).bg(blue()));
         }
@@ -318,7 +322,7 @@ impl Day {
             chip(id, label, on).on_click(cx.listener(move |this, _, _, cx| this.hub.update(cx, |hub, cx| hub.start_timer(if on { "Focus" } else { "Timer" }, minutes * 60, cx))))
         };
         let colour: Hsla = if self.unclear { rgb(0xFFB08A).into() } else { ink(TEXT) };
-        row.child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(colour).child(self.timer.clone()))
+        row.child(div().flex_1().min_w_0().text_size(pt(12.5)).text_color(colour).child(self.timer.clone()))
             .child(start("five", "5 min", 5, false, cx))
             .child(start("fifteen", "15 min", 15, false, cx))
             .child(start("focus", "Focus 25", 25, true, cx))
@@ -345,7 +349,7 @@ impl Day {
                         .gap(px(7.))
                         .rounded(px(CORNER - 3.))
                         .cursor_pointer()
-                        .text_size(px(12.5))
+                        .text_size(pt(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink(if on { TEXT } else { SOFT }))
                         .map(|d| if on { d.bg(ink(0.13)) } else { d.hover(|s| s.bg(ink(0.06))) })
@@ -367,7 +371,7 @@ impl Day {
     fn list(&self, cx: &mut Cx) -> Div {
         let hub = self.hub.read(cx);
         let row = |id: (&'static str, usize)| div().id(id).h(px(ROW)).flex_none().px(px(6.)).flex().items_center().gap(px(10.)).rounded(px(CORNER)).cursor_pointer().hover(|s| s.bg(ink(0.06)));
-        let words = |text: String, a: f32| div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(ink(a)).child(text);
+        let words = |text: String, a: f32| div().flex_1().min_w_0().truncate().text_size(pt(13.)).text_color(ink(a)).child(text);
         let mark = |symbol: &str| div().size(px(26.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).bg(ink(0.07)).child(icon(symbol, 14., ink(0.78)));
         let (rows, empty): (Vec<AnyElement>, _) = match self.tab {
             Tab::Clipboard => {
@@ -409,8 +413,7 @@ impl Day {
             }
         };
         div()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -418,8 +421,7 @@ impl Day {
             .child(
                 div()
                     .id(if self.tab == Tab::Clipboard { "clips" } else { "tasks" })
-                    .flex_1()
-                    .min_h_0()
+                    .max_h(px(CLIPS * (ROW + 2.)))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -466,7 +468,7 @@ impl Day {
                     .border_color(if chosen && !now { blue() } else { transparent_black() })
                     .map(|d| if now { d.bg(blue()) } else { d.hover(|s| s.bg(ink(0.08))) })
                     .cursor_pointer()
-                    .text_size(px(13.))
+                    .text_size(pt(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colour)
                     .child(d.to_string())
@@ -495,7 +497,7 @@ impl Day {
                             .rounded(px(9.))
                             .cursor_pointer()
                             .hover(|s| s.bg(ink(0.08)))
-                            .text_size(px(14.))
+                            .text_size(pt(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(TEXT))
                             .child(format!("{} {year}", MONTHS[month as usize - 1]))
@@ -512,7 +514,7 @@ impl Day {
                     .child(button("earlier", "back", 28.).on_click(cx.listener(|this, _, _, cx| this.turn(-1, cx))))
                     .child(button("later", "right", 28.).on_click(cx.listener(|this, _, _, cx| this.turn(1, cx)))),
             )
-            .child(div().h(px(20.)).flex().items_center().children(DAYS.map(|d| div().flex_1().text_center().text_size(px(11.)).text_color(ink(SOFT)).child(&d[..3]))))
+            .child(div().h(px(20.)).flex().items_center().children(DAYS.map(|d| div().flex_1().text_center().text_size(pt(11.)).text_color(ink(SOFT)).child(&d[..3]))))
             .children((0..weeks).map(|w| div().h(px(high)).flex().items_center().children((0..7).map(|d| cell(from + w * 7 + d, cx)).collect::<Vec<_>>())).collect::<Vec<_>>())
     }
 
@@ -532,8 +534,8 @@ impl Day {
                     .rounded(px(10.))
                     .bg(ink(0.045))
                     .child(div().w(px(3.)).h(px(16.)).flex_none().rounded_full().bg(blue()))
-                    .child(div().w(px(46.)).flex_none().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(SOFT)).child(p.at.map_or("All day".into(), |a| format!("{}:{:02}", a / 60, a % 60))))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(ink(TEXT)).child(p.text.clone()))
+                    .child(div().w(px(46.)).flex_none().text_size(pt(12.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(SOFT)).child(p.at.map_or("All day".into(), |a| format!("{}:{:02}", a / 60, a % 60))))
+                    .child(div().flex_1().min_w_0().truncate().text_size(pt(13.)).text_color(ink(TEXT)).child(p.text.clone()))
                     .child(Self::remove(("cancel", i)).on_click(cx.listener(move |this, _, _, cx| {
                         this.hub.update(cx, |hub, cx| {
                             // The list may have changed since it was drawn.
@@ -551,17 +553,16 @@ impl Day {
             .flex()
             .flex_col()
             .gap(px(8.))
-            // Three lines beside the week; next to a whole month there is as much as is left.
-            .map(|d| if self.whole_month { d.flex_1().min_h_0() } else { d.flex_none().h(px(104. + 8. + ROW)) })
-            .child(div().id("plans").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(4.)).when(rows.is_empty(), |d| d.child(note(empty).p(px(6.)))).children(rows))
+            .flex_none()
+            .child(div().id("plans").max_h(px(PLANS * ROW)).overflow_y_scroll().flex().flex_col().gap(px(4.)).when(rows.is_empty(), |d| d.child(note(empty).p(px(6.)))).children(rows))
             .child(field("plus", &self.plan))
     }
 }
 
 impl Render for Day {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let root = div().size_full().p(px(PAD)).flex().flex_col().gap(px(10.)).child(self.header(cx)).children(self.player(window.scale_factor(), cx)).child(self.timer_row(cx));
-        // The whole month takes the place of the lists, so that the panel keeps its size.
+        let root = div().w_full().p(px(PAD)).flex().flex_col().gap(px(10.)).child(self.header(cx)).children(self.player(window.scale_factor(), cx)).child(self.timer_row(cx));
+        // The whole month takes the place of the lists, so that the panel does not outgrow the screen.
         let root = if self.whole_month { root } else { root.child(self.tabs(cx)).child(self.list(cx)) };
         root.child(self.calendar(cx)).child(self.plans(cx))
     }

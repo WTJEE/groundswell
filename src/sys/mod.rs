@@ -10,6 +10,7 @@ pub mod icons;
 pub mod keys;
 pub mod media;
 pub mod stats;
+pub mod tray;
 
 use std::sync::Arc;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
@@ -24,6 +25,7 @@ pub enum Event {
     Sound(audio::Sound),
     Media(Option<media::Media>),
     Stats(stats::Stats),
+    Tray(Vec<tray::Item>),
     Settings(desk::Settings),
     Copied(String),
     Files(u64, Vec<files::Hit>),

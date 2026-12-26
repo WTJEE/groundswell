@@ -3,8 +3,8 @@
 use super::{Event, Tx, com, thread, wide};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::{Mutex, mpsc};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
@@ -16,6 +16,8 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{ABE_BOTTOM, ABM_NEW, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -26,6 +28,9 @@ static AWAY: AtomicBool = AtomicBool::new(false);
 /// screen, takes no keys and leaves the taskbar alone.
 pub static TRIAL: AtomicBool = AtomicBool::new(false);
 
+/// How high the bar should be, in points.
+pub static HIGH: AtomicU32 = AtomicU32::new(48);
+
 /// The taskbars of Windows, the main one first.
 fn taskbars() -> Vec<HWND> {
     let mut out = vec![];
@@ -33,7 +38,12 @@ fn taskbars() -> Vec<HWND> {
         for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
             let mut last = None;
             while let Ok(h) = FindWindowExW(None, last, class, None) {
-                out.push(h);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                // The one in `tray` only listens.
+                if pid != GetCurrentProcessId() {
+                    out.push(h);
+                }
                 last = Some(h);
             }
         }
@@ -41,31 +51,62 @@ fn taskbars() -> Vec<HWND> {
     out
 }
 
+/// Start buttons that float above a taskbar in a window of their own, as StartAllBack's do.
+fn start_buttons(of: &[HWND]) -> Vec<HWND> {
+    let (mut out, mut last) = (vec![], None);
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, last, w!("Button"), None) {
+            if GetWindow(h, GW_OWNER).is_ok_and(|o| of.contains(&o)) {
+                out.push(h);
+            }
+            last = Some(h);
+        }
+    }
+    out
+}
+
+fn show(bars: &[HWND], visible: bool) {
+    for h in bars.iter().copied().chain(start_buttons(bars)) {
+        unsafe {
+            if IsWindowVisible(h).as_bool() != visible {
+                _ = ShowWindowAsync(h, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+}
+
 /// Takes the Windows taskbar off the screen or puts it back. Nothing is changed in its
-/// settings, and the room it reserves stays reserved, so no window moves.
+/// settings, and the room it reserves stays reserved.
 pub fn taskbar(visible: bool) {
     if TRIAL.load(SeqCst) {
         return;
     }
     AWAY.store(!visible, SeqCst);
-    for h in taskbars() {
-        unsafe { _ = ShowWindowAsync(h, if visible { SW_SHOWNA } else { SW_HIDE }) };
+    show(&taskbars(), visible);
+}
+
+/// Shows only the main one for a while, or hides it again.
+pub fn reveal(on: bool) {
+    if !TRIAL.load(SeqCst) {
+        AWAY.store(!on, SeqCst);
+        show(&taskbars()[..1.min(taskbars().len())], on);
     }
 }
 
 /// Hides a taskbar that came back without telling anyone.
 pub fn keep_away() {
-    for h in taskbars() {
-        if AWAY.load(SeqCst) && unsafe { IsWindowVisible(h) }.as_bool() {
-            unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
-        }
+    if AWAY.load(SeqCst) {
+        show(&taskbars(), false);
     }
 }
 
 /// Explorer shows its bar again after a restart and with some of its panels.
 pub fn shown_again(h: HWND) {
-    if AWAY.load(SeqCst) && matches!(super::apps::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-        unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
+    if AWAY.load(SeqCst) && matches!(super::apps::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Button") {
+        let bars = taskbars();
+        if bars.contains(&h) || start_buttons(&bars).contains(&h) {
+            unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
+        }
     }
 }
 
@@ -83,20 +124,120 @@ pub fn taskbar_in_use() -> bool {
 }
 
 /// Watches over the program that hid the taskbar and brings it back should that program
-/// end in any way at all.
+/// end in any way at all. It also keeps the room for the bar, because Windows does not
+/// listen to the program that has the tray.
 pub fn guard(pid: u32) {
+    let mut kept: Vec<isize> = vec![];
+    // One bar in each line. The last one is followed by the end of the other program.
+    for line in std::io::stdin().lines().map_while(|l| l.ok()) {
+        match line.split(' ').filter_map(|n| n.parse().ok()).collect::<Vec<isize>>()[..] {
+            [h] => {
+                kept.retain(|k| *k != h);
+                release(h);
+            }
+            [h, l, t, r, b] => {
+                if !kept.contains(&h) {
+                    kept.push(h);
+                }
+                keep(h, RECT { left: l as i32, top: t as i32, right: r as i32, bottom: b as i32 });
+            }
+            _ => {}
+        }
+    }
     unsafe {
         if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             WaitForSingleObject(p, INFINITE);
             _ = CloseHandle(p);
         }
     }
+    kept.into_iter().for_each(release);
     taskbar(true);
 }
 
+static GUARD: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
+
 pub fn start_guard() -> std::io::Result<()> {
     const DETACHED_PROCESS: u32 = 8;
-    std::process::Command::new(std::env::current_exe()?).args(["--guard", &std::process::id().to_string()]).creation_flags(DETACHED_PROCESS).spawn().map(drop)
+    let mut child = std::process::Command::new(std::env::current_exe()?).args(["--guard", &std::process::id().to_string()]).stdin(std::process::Stdio::piped()).creation_flags(DETACHED_PROCESS).spawn()?;
+    *GUARD.lock().unwrap() = child.stdin.take();
+    Ok(())
+}
+
+fn tell_guard(line: String) {
+    use std::io::Write;
+    if let Some(g) = GUARD.lock().unwrap().as_mut() {
+        _ = writeln!(g, "{line}").and_then(|_| g.flush());
+    }
+}
+
+/// Windows that keep room free, and where.
+static KEPT: Mutex<Vec<(isize, Screen)>> = Mutex::new(vec![]);
+
+fn room(h: isize) -> APPBARDATA {
+    APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: HWND(h as *mut c_void), uCallbackMessage: WM_USER + 77, uEdge: ABE_BOTTOM, ..Default::default() }
+}
+
+/// Where the room for windows ends on the screen with this place.
+fn room_ends(r: &RECT) -> i32 {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { _ = GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut i) };
+    i.rcWork.bottom
+}
+
+fn keep(h: isize, r: RECT) {
+    // Explorer can be busy for seconds, above all when many programs answer to a new tray.
+    for _ in 0..20 {
+        let mut a = room(h);
+        unsafe {
+            SHAppBarMessage(ABM_NEW, &mut a);
+            a.rc = r;
+            SHAppBarMessage(ABM_SETPOS, &mut a);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if room_ends(&r) <= r.top {
+            return;
+        }
+    }
+}
+
+fn release(h: isize) {
+    unsafe { SHAppBarMessage(ABM_REMOVE, &mut room(h)) };
+}
+
+fn ask_for_room(h: isize, s: &Screen) {
+    // Right above the room of the Windows taskbar.
+    tell_guard(format!("{h} {} {} {} {}", s.all[0], s.top, s.all[2], s.top + s.more));
+}
+
+/// Keeps the part of the bar free that is higher than the Windows taskbar, so that no
+/// window ends up behind it. Windows does this for every bar that asks.
+pub fn reserve(h: isize, s: &Screen) {
+    if s.more > 0 && !TRIAL.load(SeqCst) {
+        KEPT.lock().unwrap().push((h, *s));
+        ask_for_room(h, s);
+    }
+}
+
+/// Asks again where the room got lost, as it does when Explorer starts anew.
+pub fn keep_room() {
+    for (h, s) in KEPT.lock().unwrap().iter() {
+        if room_ends(&RECT { left: s.all[0], top: s.all[1], right: s.all[2], bottom: s.all[3] }) > s.top {
+            ask_for_room(*h, s);
+        }
+    }
+}
+
+/// Gives back all the room that was kept.
+pub fn release_all() {
+    for (h, _) in KEPT.lock().unwrap().drain(..) {
+        tell_guard(h.to_string());
+    }
+}
+
+/// Seconds since a key or the mouse was last touched.
+pub fn idle() -> u32 {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { if GetLastInputInfo(&mut i).as_bool() { windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000 } else { 0 } }
 }
 
 /// A place for a bar, in pixels of the screen.
@@ -108,10 +249,24 @@ pub struct Screen {
     pub all: [i32; 4],
     /// Where the bar starts.
     pub top: i32,
+    /// How much higher it is than the Windows taskbar.
+    pub more: i32,
     pub main: bool,
 }
 
-/// The screens, each with the room Windows keeps free at the bottom.
+/// How high the taskbar of Windows is on this screen. One that hides itself or stands on
+/// another side keeps nothing free at the bottom.
+fn taskbar_high(m: &RECT) -> i32 {
+    let high = |h: HWND| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r).ok()? };
+        let here = r.left < m.right && r.right > m.left && r.bottom == m.bottom && r.right - r.left > (m.right - m.left) / 2;
+        here.then_some(r.bottom - r.top)
+    };
+    taskbars().into_iter().filter_map(high).max().unwrap_or(0)
+}
+
+/// The screens, each with the room for a bar at the bottom.
 pub fn screens() -> Vec<Screen> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         unsafe {
@@ -120,17 +275,16 @@ pub fn screens() -> Vec<Screen> {
                 let (mut x, mut y) = (96, 96);
                 _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
                 let scale = x as f32 / 96.0;
-                let kept = i.rcMonitor.bottom - i.rcWork.bottom;
-                // A taskbar that hides itself, or stands on another side, keeps nothing free here.
-                let high = if kept as f32 >= 30.0 * scale { kept } else { (44.0 * scale) as i32 };
                 let r = i.rcMonitor;
-                (*(list.0 as *mut Vec<Screen>)).push(Screen { monitor: m.0 as isize, scale, all: [r.left, r.top, r.right, r.bottom], top: r.bottom - high, main: i.dwFlags & 1 == 1 });
+                let theirs = taskbar_high(&r).min(r.bottom - i.rcWork.bottom);
+                let high = ((HIGH.load(SeqCst) as f32 * scale) as i32).max(theirs);
+                (*(list.0 as *mut Vec<Screen>)).push(Screen { monitor: m.0 as isize, scale, all: [r.left, r.top, r.right, r.bottom], top: r.bottom - high, more: high - theirs, main: i.dwFlags & 1 == 1 });
             }
             true.into()
         }
     }
     if TRIAL.load(SeqCst) {
-        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1040, main: true }];
+        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1080 - HIGH.load(SeqCst) as i32, more: 0, main: true }];
     }
     let mut out: Vec<Screen> = vec![];
     unsafe { _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };

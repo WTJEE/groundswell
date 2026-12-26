@@ -223,14 +223,14 @@ impl Start {
             Line::Title(t) => title(*t).pt(px(12.)).pb(px(6.)).px(px(6.)).into_any_element(),
             Line::Grid(r) => {
                 let cells = r.clone().map(|i| {
-                    let label = div().w_full().px(px(4.)).truncate().text_center().text_size(px(12.)).text_color(ink(0.86)).child(name(&entries[i]));
+                    let label = div().w_full().px(px(4.)).truncate().text_center().text_size(pt(12.)).text_color(ink(0.86)).child(name(&entries[i]));
                     self.entry(i, &entries[i], cx).w(relative(1. / COLUMNS as f32)).h(px(86.)).flex_col().justify_center().gap(px(8.)).child(self.picture(&entries[i], ICON, cx)).child(label)
                 });
                 div().flex().children(cells.collect::<Vec<_>>()).into_any_element()
             }
             Line::Pairs(r) => {
                 let cells = r.clone().map(|i| {
-                    let label = div().flex_1().min_w_0().truncate().text_size(px(13.)).child(name(&entries[i]));
+                    let label = div().flex_1().min_w_0().truncate().text_size(pt(13.)).child(name(&entries[i]));
                     self.entry(i, &entries[i], cx).w(relative(0.5)).h(px(42.)).px(px(8.)).gap(px(10.)).child(self.picture(&entries[i], 24., cx)).child(label)
                 });
                 div().flex().children(cells.collect::<Vec<_>>()).into_any_element()
@@ -248,8 +248,8 @@ impl Start {
                     .px(px(10.))
                     .gap(px(12.))
                     .child(self.picture(e, 24., cx))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).child(name(e)))
-                    .child(div().max_w(px(200.)).truncate().text_size(px(12.)).text_color(ink(FAINT)).child(kind))
+                    .child(div().flex_1().min_w_0().truncate().text_size(pt(13.5)).child(name(e)))
+                    .child(div().max_w(px(200.)).truncate().text_size(pt(12.)).text_color(ink(FAINT)).child(kind))
                     .into_any_element()
             }
         }
@@ -259,7 +259,7 @@ impl Start {
     fn choose(&self, pin: &Pin, cx: &mut Context<Self>) -> Div {
         let pinned = self.hub.read(cx).is_pinned(&pin.id);
         let (kept, run) = (pin.clone(), Entry::App(pin.clone()));
-        let label = div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(pin.name.clone());
+        let label = div().flex_1().min_w_0().truncate().text_size(pt(13.)).font_weight(FontWeight::SEMIBOLD).child(pin.name.clone());
         card()
             .my(px(4.))
             .h(px(46.))
@@ -297,8 +297,8 @@ impl Start {
         }
         let user = if self.hub.read(cx).demo { "Ada Nowak".to_string() } else { desk::user() };
         let first: String = user.chars().take(1).flat_map(char::to_uppercase).collect();
-        row.child(div().size(px(32.)).flex_none().flex().items_center().justify_center().rounded_full().bg(blue()).text_color(rgb(0x061022)).text_size(px(13.)).font_weight(FontWeight::BOLD).child(first))
-            .child(div().flex_1().min_w_0().pl(px(6.)).truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(user))
+        row.child(div().size(px(32.)).flex_none().flex().items_center().justify_center().rounded_full().bg(blue()).text_color(rgb(0x061022)).text_size(pt(13.)).font_weight(FontWeight::BOLD).child(first))
+            .child(div().flex_1().min_w_0().pl(px(6.)).truncate().text_size(pt(13.5)).font_weight(FontWeight::SEMIBOLD).child(user))
             .child(button("settings", "gear", 34.).on_click(cx.listener(|this, _, _, cx| {
                 this.hub.read(cx).launch("ms-settings:", false);
                 close(&this.hub, cx);
@@ -362,7 +362,7 @@ impl Render for Start {
                     .gap(px(10.))
                     .rounded(px(CORNER))
                     .bg(ink(0.07))
-                    .text_size(px(14.))
+                    .text_size(pt(14.))
                     .child(icon("search", 18., ink(SOFT)))
                     .child(div().flex_1().min_w_0().child(self.input.clone())),
             )

@@ -70,7 +70,7 @@ pub struct Peek {
 pub fn size(hub: &Hub, id: &str) -> (f32, f32) {
     let group = hub.group(id);
     match group.as_ref().map_or(0, |g| g.windows.len()) {
-        0 => ((group.map_or(0, |g| g.name.chars().count()) as f32 * 7.6 + 30.0).clamp(60.0, 320.0), 34.0),
+        0 => ((group.map_or(0, |g| g.name.chars().count()) as f32 * 8.0 * f32::from(pt(1.)) + 34.0).clamp(60.0, 380.0), 36.0),
         n if n <= MOST => (n as f32 * (CARD.0 + EDGE) + EDGE, CARD.1 + EDGE * 2.0),
         n => (LIST, n.min(ROWS) as f32 * ROW + EDGE * 2.0),
     }
@@ -126,7 +126,7 @@ impl Peek {
             .items_center()
             .gap(px(8.))
             .children(small)
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(w.title.clone()))
+            .child(div().flex_1().min_w_0().truncate().text_size(pt(12.5)).child(w.title.clone()))
             .child(button(("close", hwnd as usize), "close", 24.).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.hub.read(cx).close_window(hwnd);
@@ -152,7 +152,7 @@ impl Render for Peek {
         let base = div().id("peek").size_full().flex().text_color(ink(TEXT));
         let Some(g) = self.hub.read(cx).group(&self.id) else { return base };
         match g.windows.len() {
-            0 => base.items_center().justify_center().px(px(12.)).child(div().truncate().text_size(px(13.)).child(g.name)),
+            0 => base.items_center().justify_center().px(px(12.)).child(div().truncate().text_size(pt(13.)).child(g.name)),
             n if n <= MOST => {
                 let cards = g.windows.iter().map(|w| self.card(&g, w, window, cx)).collect::<Vec<_>>();
                 base.p(px(EDGE)).gap(px(EDGE)).children(cards)

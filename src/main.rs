@@ -13,7 +13,6 @@ use hub::Hub;
 use std::collections::HashMap;
 use std::time::Duration;
 use sys::desk::{self, Screen};
-use sys::icons::Sizes;
 use ui::bar::Bar;
 use ui::sheet;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
@@ -42,7 +41,9 @@ fn main() {
         _ => {}
     }
     // One bar is enough. Windows forgets the name when the program ends.
-    let first = unsafe { CreateMutexW(None, false, w!("Local\\GroundswellBar")).is_ok() && GetLastError() != ERROR_ALREADY_EXISTS };
+    // Tests with a home of their own do not count.
+    let name = if std::env::var_os("GROUNDSWELL_HOME").is_some() { w!("Local\\GroundswellTest") } else { w!("Local\\GroundswellBar") };
+    let first = unsafe { CreateMutexW(None, false, name).is_ok() && GetLastError() != ERROR_ALREADY_EXISTS };
     if !first {
         return;
     }
@@ -51,6 +52,7 @@ fn main() {
         return eprintln!("The guard did not start: {e}");
     }
     run(bars);
+    desk::release_all();
     desk::taskbar(true);
 }
 
@@ -63,13 +65,8 @@ fn run(f: impl FnOnce(&mut App) + 'static) {
     });
 }
 
-/// Icons as sharp as the screen allows.
-fn sizes(high: f32, scale: f32) -> Sizes {
-    Sizes((if high >= 46.0 { 26.0 } else { 22.0 } * scale).round() as u32, (40.0 * scale).round() as u32)
-}
-
 fn stage(show: &str, cx: &mut App) {
-    let hub = cx.new(|cx| Hub::new(true, sizes(ui::stage::HIGH, 1.0), cx));
+    let hub = cx.new(|cx| Hub::new(true, 1.0, cx));
     let show = show.to_string();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-4000.), px(100.)), size(px(1920.), px(1080.))))),
@@ -102,7 +99,7 @@ struct Bars {
 fn bars(cx: &mut App) {
     let screens = desk::screens();
     let Some(main) = screens.first() else { return cx.quit() };
-    let hub = cx.new(|cx| Hub::new(false, sizes((main.all[3] - main.top) as f32 / main.scale, main.scale), cx));
+    let hub = cx.new(|cx| Hub::new(false, main.scale, cx));
     if !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst) {
         sys::keys::start(hub.read(cx).sender());
     }
@@ -110,10 +107,20 @@ fn bars(cx: &mut App) {
     arrange(&all, &hub, cx);
     // A film gets its screen for itself.
     let me = all.clone();
-    cx.observe(&hub, move |hub, cx| veil(&me, &hub, cx)).detach();
+    let mut high = desk::HIGH.load(std::sync::atomic::Ordering::SeqCst);
+    cx.observe(&hub, move |hub, cx| {
+        if std::mem::replace(&mut high, desk::HIGH.load(std::sync::atomic::Ordering::SeqCst)) != high {
+            arrange(&me, &hub, cx);
+        }
+        veil(&me, &hub, cx);
+    })
+    .detach();
     cx.spawn(async move |cx| {
-        loop {
+        for i in 1u64.. {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
+            if i % 6 == 0 {
+                desk::keep_room();
+            }
             cx.update(|cx| {
                 arrange(&all, &hub, cx);
                 if !hub.read(cx).revealed {
@@ -131,7 +138,14 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     if screens.is_empty() || all.read(cx).screens == screens {
         return;
     }
+    // Who tries another size wants to go on trying.
+    let looking = hub.read(cx).open.clone().filter(|o| o.panel == hub::Panel::Look);
     sheet::close(hub, cx);
+    desk::release_all();
+    if let Some(o) = looking {
+        let hub = hub.clone();
+        cx.defer(move |cx| ui::toggle(&hub, o.panel, o.x, o.monitor, cx));
+    }
     for (_, old) in all.update(cx, |a, _| {
         a.screens = screens.clone();
         a.hidden.clear();
@@ -169,6 +183,7 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
             });
             if let Some(at) = at {
                 sheet::place(at, s.all[0], s.top, w, h, false);
+                desk::reserve(at.0 as isize, &s);
                 // Windows' own bar leaves once ours is there.
                 desk::taskbar(false);
             }
@@ -180,7 +195,7 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
 fn veil(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     let (full, revealed) = (hub.read(cx).desktop.full.clone(), hub.read(cx).revealed);
     for (s, window) in all.read(cx).open.clone() {
-        let hide = revealed || full.contains(&s.monitor);
+        let hide = revealed && s.main || full.contains(&s.monitor);
         if all.update(cx, |a, _| a.hidden.insert(s.monitor, hide)).unwrap_or(false) != hide {
             _ = window.update(cx, |_, window, _| {
                 if let Some(h) = sheet::hwnd(window) {

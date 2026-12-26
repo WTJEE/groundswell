@@ -20,7 +20,7 @@ pub const HIGH: f32 = 48.0;
 
 impl Stage {
     pub fn new(hub: Entity<Hub>, show: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let screen = Screen { monitor: 0, scale: 1.0, all: [0, 0, W as i32, H as i32], top: (H - HIGH) as i32, main: true };
+        let screen = Screen { monitor: 0, scale: 1.0, all: [0, 0, W as i32, H as i32], top: (H - HIGH) as i32, more: 0, main: true };
         let bar = cx.new(|cx| Bar::new(hub.clone(), screen, cx));
         let fixed = show
             .split(',')
@@ -29,6 +29,7 @@ impl Stage {
                     "start" => (Panel::Start, 0.),
                     "quick" => (Panel::Quick, 1130.),
                     "day" => (Panel::Day, W),
+                    "look" => (Panel::Look, 700.),
                     _ => return None,
                 };
                 let v = sheet::view(&hub, &panel, window, cx);
@@ -74,8 +75,7 @@ impl Render for Stage {
             .map(|(p, x, v)| {
                 let (w, h) = sheet::measure(hub, p);
                 let left = (x - w / 2.).clamp(10., W - w - 10.);
-                let small = matches!(p, Panel::Menu(_) | Panel::Peek(_));
-                div().absolute().left(px(left)).top(px(H - HIGH - 5. - h)).w(px(w)).h(px(h)).child(sheet::frame(SharedString::from(format!("{p:?}")), v.clone(), small))
+                div().absolute().left(px(left)).top(px(H - HIGH - 5. - h)).w(px(w)).h(px(h)).flex().flex_col().justify_end().child(sheet::frame(SharedString::from(format!("{p:?}")), v.clone(), sheet::shape(p), false))
             })
             .collect();
         let light = |x: f32, y: f32, w: f32, h: f32, c: u32, a: f32| {

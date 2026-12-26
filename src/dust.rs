@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 /// Points of a marble head: place, direction of the surface, weight.
 static HEAD: &[u8] = include_bytes!("../assets/head.bin");
@@ -84,13 +85,20 @@ static INK: LazyLock<Vec<[u8; 4]>> = LazyLock::new(|| {
 /// Turns the plane into a picture and clears it for the next one.
 fn develop(plane: &mut [u16], (w, h): Area) -> Arc<RenderImage> {
     let mut out = vec![0u8; w * h * 4];
-    for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(plane.iter_mut()) {
-        if *v > 0 {
-            // Brightness becomes how much the point covers of what lies behind it.
-            let level = (*v as usize).min(LEVELS - 1);
-            *o = INK[level.max(LEVELS * 3 / 5)];
-            o[3] = (level * 5 / 8).min(255) as u8;
-            *v = 0;
+    let ink: &[[u8; 4]] = &INK;
+    for (out, plane) in out.chunks_exact_mut(w * 4).zip(plane.chunks_exact_mut(w)) {
+        // Above the waves there is nothing.
+        if plane.iter().fold(0, |all, v| all | v) == 0 {
+            continue;
+        }
+        for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(plane) {
+            if *v > 0 {
+                // Brightness becomes how much the point covers of what lies behind it.
+                let level = (*v as usize).min(LEVELS - 1);
+                *o = ink[level.max(LEVELS * 3 / 5)];
+                o[3] = (level * 5 / 8).min(255) as u8;
+                *v = 0;
+            }
         }
     }
     picture(w as u32, h as u32, out)
@@ -103,6 +111,25 @@ fn random(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 / (1u32 << 24) as f32
 }
 
+/// The sine of an angle that grows evenly, without asking for a sine each time.
+struct Turn {
+    at: (f32, f32),
+    by: (f32, f32),
+}
+
+impl Turn {
+    fn new(high: f32, from: f32, by: f32) -> Self {
+        let (s, c) = from.sin_cos();
+        Self { at: (s * high, c * high), by: by.sin_cos() }
+    }
+
+    fn next(&mut self) -> f32 {
+        let ((s, c), (bs, bc)) = (self.at, self.by);
+        self.at = (s * bc + c * bs, c * bc - s * bs);
+        s
+    }
+}
+
 /// The swell along the bar. What can be heard starts in the middle and travels to both ends.
 #[derive(Default)]
 pub struct Tide {
@@ -111,6 +138,11 @@ pub struct Tide {
     time: f32,
     follow: f32,
     plane: Vec<u16>,
+    /// When something was last heard.
+    heard: Option<Instant>,
+    /// Counts the steps. Bars of the same size share the picture of a step.
+    pub step: u64,
+    drawn: Vec<(u64, [f32; 3], Arc<RenderImage>)>,
 }
 
 /// How far a wave travels in one step, in points of the interface.
@@ -125,11 +157,34 @@ impl Tide {
         self.past.push_front(self.follow);
         self.past.truncate(400);
         self.time += 1.0 / 30.0;
+        self.step += 1;
+        self.heard = Some(Instant::now());
     }
 
-    /// The last wave has left the bar.
-    pub fn calm(&self) -> bool {
-        self.past.iter().take(90).all(|p| *p < 0.02)
+    /// How often a quiet sea moves.
+    pub const DRIFT: Duration = Duration::from_millis(66);
+
+    /// A small step of a quiet sea. Says no while there is something to hear.
+    pub fn drift(&mut self) -> bool {
+        if self.heard.is_some_and(|h| h.elapsed() < Duration::from_millis(250)) {
+            return false;
+        }
+        self.time += Self::DRIFT.as_secs_f32() * 0.7;
+        self.step += 1;
+        true
+    }
+
+    /// The picture of this step, and those that nobody shows any more.
+    pub fn show(&mut self, w: f32, h: f32, scale: f32) -> (Arc<RenderImage>, Vec<Arc<RenderImage>>) {
+        let want = [w, h, scale];
+        if let Some(d) = self.drawn.iter().find(|d| d.0 == self.step && d.1 == want) {
+            return (d.2.clone(), vec![]);
+        }
+        let new = self.draw(w, h, scale);
+        let step = self.step;
+        let old = self.drawn.extract_if(.., |d| d.0 + 3 < step).map(|d| d.2).collect();
+        self.drawn.push((step, want, new.clone()));
+        (new, old)
     }
 
     fn at(&self, far: f32) -> f32 {
@@ -140,7 +195,7 @@ impl Tide {
         (get(i) + (get(i + 1) - get(i)) * k) * (1.0 - far / 1700.0).max(0.25)
     }
 
-    pub fn draw(&mut self, w: f32, h: f32, scale: f32) -> Arc<RenderImage> {
+    fn draw(&mut self, w: f32, h: f32, scale: f32) -> Arc<RenderImage> {
         const ROWS: usize = 9;
         let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
         let mut plane = std::mem::take(&mut self.plane);
@@ -148,14 +203,19 @@ impl Tide {
         plane.resize(area.0 * area.1, 0);
         let n = (w / 4.6) as usize;
         let t = self.time;
-        for i in 0..n {
-            let x = (i as f32 + 0.5) * w / n as f32;
-            let at = x / 100.0;
-            let loud = self.at((x - w / 2.0).abs());
-            for r in 0..ROWS {
-                let d = r as f32 / (ROWS - 1) as f32;
-                let a = at * 1.5 - t * 1.3 + d * 2.2;
-                let wave = 0.62 * a.sin() + 0.26 * (at * 3.3 + t * 0.9 + d * 3.1).sin() + 0.12 * (at * 6.1 - t * 2.1 + d).sin();
+        let step = w / n as f32;
+        let loud: Vec<f32> = (0..n).map(|i| self.at(((i as f32 + 0.5) * step - w / 2.0).abs())).collect();
+        for r in 0..ROWS {
+            let d = r as f32 / (ROWS - 1) as f32;
+            let start = 0.005 * step;
+            let mut parts = [
+                Turn::new(0.62, start * 1.5 - t * 1.3 + d * 2.2, 0.01 * step * 1.5),
+                Turn::new(0.26, start * 3.3 + t * 0.9 + d * 3.1, 0.01 * step * 3.3),
+                Turn::new(0.12, start * 6.1 - t * 2.1 + d, 0.01 * step * 6.1),
+            ];
+            for (i, &loud) in loud.iter().enumerate() {
+                let x = (i as f32 + 0.5) * step;
+                let wave: f32 = parts.iter_mut().map(Turn::next).sum();
                 let y = 0.96 - 0.62 * d * (0.72 + 0.28 * loud) - (0.13 + 0.30 * loud) * (0.5 + 0.5 * d) * (wave + 0.42);
                 let v = (560.0 + 760.0 * loud) * (1.0 - 0.55 * d) * (0.35 + 0.65 * smooth(wave * 0.6 + 0.5));
                 let shift = if r % 2 == 0 { 0.0 } else { 2.3 };
@@ -291,9 +351,38 @@ mod tests {
         assert!(t.at(0.0) > 0.3 && t.at(400.0) == 0.0);
         (0..31).for_each(|_| t.hear(0.0));
         assert!(t.at(400.0) > t.at(0.0));
-        assert!(!t.calm());
         (0..200).for_each(|_| t.hear(0.0));
-        assert!(t.calm());
+        assert!((0..9).all(|i| t.at(i as f32 * 100.0) < 0.02));
+    }
+
+    #[test]
+    fn a_quiet_sea_waits_for_the_music() {
+        let mut t = Tide::default();
+        assert!(t.drift());
+        t.hear(0.5);
+        assert!(!t.drift());
+    }
+
+    #[test]
+    fn bars_of_one_size_share_a_picture() {
+        let mut t = Tide::default();
+        let (a, b) = (t.show(200.0, 48.0, 1.0).0, t.show(200.0, 48.0, 1.0).0);
+        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &t.show(300.0, 48.0, 1.0).0));
+        // Every picture is handed back once, so that none stays with the graphics card.
+        let back: usize = (0..50).map(|_| {
+            t.drift();
+            t.show(200.0, 48.0, 1.0).1.len()
+        }).sum();
+        assert_eq!(back + t.drawn.len(), 52);
+        assert!(t.drawn.len() <= 5);
+    }
+
+    #[test]
+    fn turning_is_as_good_as_a_sine() {
+        let mut turn = Turn::new(0.62, 1.3, 0.07);
+        for i in 0..1000 {
+            assert!((turn.next() - 0.62 * (1.3 + 0.07 * i as f32).sin()).abs() < 1e-3);
+        }
     }
 
     #[test]

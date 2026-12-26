@@ -1,10 +1,10 @@
 //! What a right click on the bar offers.
 
 use super::*;
-use crate::hub::{Group, Hub};
+use crate::hub::{Group, Hub, Panel};
 use crate::keep::Pin;
 
-const WIDE: f32 = 272.0;
+const WIDE: f32 = 306.0;
 const ROW: f32 = 34.0;
 const EDGE: f32 = 7.0;
 const LINE: f32 = 11.0;
@@ -104,9 +104,13 @@ impl Menu {
 
     fn bar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hub = self.hub.read(cx);
-        let (boot, key, dust) = (hub.starts_with_windows, hub.keep.win_key, hub.keep.dust);
+        let (boot, key) = (hub.starts_with_windows, hub.keep.win_key);
         vec![
-            row("tray", Some("expand"), "Show the Windows tray").on_click(cx.listener(|this, _, _, cx| {
+            row("look", Some("sliders"), "Make it yours").on_click(cx.listener(|this, _, _, cx| {
+                let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
+                toggle(&this.hub, Panel::Look, x, monitor, cx);
+            })).into_any_element(),
+            row("tray", Some("expand"), "Show the Windows taskbar").on_click(cx.listener(|this, _, _, cx| {
                 close(&this.hub, cx);
                 sheet::reveal(&this.hub, cx);
             })).into_any_element(),
@@ -114,7 +118,6 @@ impl Menu {
             line().into_any_element(),
             check("boot", "power", "Start with Windows", boot).on_click(self.act(cx, move |h, cx| h.start_with_windows(!boot, cx))).into_any_element(),
             check("key", "windows", "Windows key opens the menu", key).on_click(self.act(cx, move |h, cx| h.use_win_key(!key, cx))).into_any_element(),
-            check("dust", "wave", "Waves on the bar", dust).on_click(self.act(cx, move |h, cx| h.show_dust(!dust, cx))).into_any_element(),
             line().into_any_element(),
             row("quit", Some("close"), "Quit Groundswell").on_click(|_, _, cx| cx.quit()).into_any_element(),
         ]
@@ -130,6 +133,6 @@ impl Render for Menu {
                 None => vec![],
             },
         };
-        div().size_full().p(px(EDGE)).flex().flex_col().text_size(px(13.)).text_color(ink(TEXT)).children(rows)
+        div().size_full().p(px(EDGE)).flex().flex_col().text_size(pt(13.)).text_color(ink(TEXT)).children(rows)
     }
 }

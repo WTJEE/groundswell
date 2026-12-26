@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub const SIZE: (f32, f32) = (372., 470.);
+pub const SIZE: (f32, f32) = (380., 480.);
 const TILE: f32 = 58.;
 const SLIDER: f32 = 38.;
 const FOCUS: &str = "Focus";
@@ -83,7 +83,7 @@ pub fn after_close(hub: &Entity<Hub>, cx: &mut App, f: impl FnOnce(&mut Hub) + '
     close(hub, cx);
     let hub = hub.downgrade();
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_millis(180)).await;
+        cx.background_executor().timer(Duration::from_millis(230)).await;
         _ = hub.update(cx, |hub, _| f(hub));
     })
     .detach();
@@ -177,7 +177,7 @@ impl Quick {
             }))
             .child(div().absolute().left_0().top_0().h_full().w(relative(value)).min_w(px(SLIDER)).rounded_full().bg(if muted { ink(0.16) } else { blue() }))
             .child(grip(held, &cx.entity(), move |this: &mut Self, at, done, cx| this.slide(which, at, done, cx)))
-            .child(div().absolute().right(px(14.)).top_0().h_full().flex().items_center().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(if value > 0.9 && !muted { rgb(0x061022).into() } else { ink(SOFT) }).child(format!("{}", (value * 100.).round())))
+            .child(div().absolute().right(px(14.)).top_0().h_full().flex().items_center().text_size(pt(12.)).font_weight(FontWeight::SEMIBOLD).text_color(if value > 0.9 && !muted { rgb(0x061022).into() } else { ink(SOFT) }).child(format!("{}", (value * 100.).round())))
             .child(match which {
                 Slider::Light => mark.child(icon(symbol, 17., ink_on)).into_any_element(),
                 Slider::Volume => mark.id("mute").occlude().hover(|s| s.bg(black().opacity(0.14))).child(icon(symbol, 17., ink_on)).on_click(cx.listener(|this, _, _, cx| this.mute(cx))).into_any_element(),
@@ -215,8 +215,8 @@ impl Quick {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(name.to_string()))
-                    .child(div().text_size(px(11.5)).text_color(ink(SOFT)).truncate().child(about)),
+                    .child(div().text_size(pt(13.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(name.to_string()))
+                    .child(div().text_size(pt(11.5)).text_color(ink(SOFT)).truncate().child(about)),
             )
             .child(icon("right", 13., ink(FAINT)))
             .on_click(cx.listener(move |this, _, _, cx| deeper(this, cx)))
@@ -300,7 +300,7 @@ impl Quick {
                 .cursor_pointer()
                 .hover(move |s| s.bg(over))
                 .child(icon(symbol, 19., colour))
-                .child(div().text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(if on { colour } else { ink(0.78) }).whitespace_nowrap().child(name))
+                .child(div().text_size(pt(10.5)).font_weight(FontWeight::MEDIUM).text_color(if on { colour } else { ink(0.78) }).whitespace_nowrap().child(name))
                 .on_click(cx.listener(move |this, _, _, cx| press(this, cx)))
         };
         let row = |four: &[(&'static str, &'static str, bool, Press)], cx: &mut Cx| div().flex().gap(px(8.)).children(four.iter().map(|b| one(*b, cx)).collect::<Vec<_>>());
@@ -314,7 +314,7 @@ impl Quick {
             return row
                 .children(ways.map(|(name, how)| {
                     let sure = self.sure == Some(how);
-                    chip(name, if sure { "Sure?" } else { name }, sure).flex_1().px_0().text_size(px(12.)).on_click(cx.listener(move |this, _, _, cx| {
+                    chip(name, if sure { "Sure?" } else { name }, sure).flex_1().px_0().text_size(pt(12.)).on_click(cx.listener(move |this, _, _, cx| {
                         // Unsaved work would be lost, so one stray click must not be enough.
                         if how == desk::Leave::Sleep || this.sure == Some(how) {
                             after_close(&this.hub, cx, move |hub| hub.leave(how));
@@ -364,7 +364,7 @@ impl Quick {
                     .bg(if on { blue().opacity(0.15) } else { ink(0.045) })
                     .cursor_pointer()
                     .hover(move |s| s.bg(if on { blue().opacity(0.22) } else { ink(0.085) }))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(ink(TEXT)).child(name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(pt(13.)).text_color(ink(TEXT)).child(name.clone()))
                     .children(on.then(|| icon("check", 17., blue())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.hub.update(cx, |hub, cx| {
@@ -378,7 +378,7 @@ impl Quick {
             })
             .collect();
         div()
-            .size_full()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -394,21 +394,21 @@ impl Quick {
                     .child(title("Play sound on").flex_1())
                     .child(button("sound-settings", "gear", 30.).on_click(cx.listener(|this, _, _, cx| this.go("ms-settings:sound", cx)))),
             )
-            .child(div().id("outputs").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(8.)).when(rows.is_empty(), |d| d.child(note("Nothing is connected that could play sound."))).children(rows))
+            .child(div().id("outputs").max_h(px(300.)).overflow_y_scroll().flex().flex_col().gap(px(8.)).when(rows.is_empty(), |d| d.child(note("Nothing is connected that could play sound."))).children(rows))
             .child(volume)
     }
 }
 
 impl Render for Quick {
     fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let root = div().size_full().p(px(PAD));
+        let root = div().w_full().p(px(PAD));
         if self.outputs {
             return root.child(self.output_list(cx));
         }
         let (light, volume) = (self.hub.read(cx).settings.light, self.hub.read(cx).sound.volume);
         root.flex()
             .flex_col()
-            .justify_between()
+            .gap(px(16.))
             .child(self.tiles(cx))
             .child(div().flex().flex_col().gap(px(10.)).children(light.map(|v| self.slider(Slider::Light, v, cx))).child(self.slider(Slider::Volume, volume, cx)))
             .child(self.helpers(cx))

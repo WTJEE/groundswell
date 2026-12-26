@@ -17,7 +17,7 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "heart-on" => (true, r#"<path d="M12 20.700C5.200 16.300 2.900 12.900 2.900 9.300a5.100 5.100 0 0 1 9.100-3.100 5.100 5.100 0 0 1 9.100 3.100c0 3.600-2.300 7-9.100 11.400z"/>"#),
         "download" => (false, r#"<path d="M12 4v11M7.500 10.800 12 15.300l4.500-4.500M4.800 19.800h14.400"/>"#),
         "sound" => (false, r#"<path d="M6 4v5M6 14v6M12 4v9M12 18v2M18 4v2.500M18 11.500V20"/><circle cx="6" cy="11.500" r="2.200"/><circle cx="12" cy="15.500" r="2.200"/><circle cx="18" cy="9" r="2.200"/>"#),
-        "settings" => (false, r#"<path d="M4 7h9M18.500 7H20M4 17h1.500M11 17h9"/><circle cx="15.700" cy="7" r="2.600"/><circle cx="8.300" cy="17" r="2.600"/>"#),
+        "sliders" => (false, r#"<path d="M4 7h9M18.500 7H20M4 17h1.500M11 17h9"/><circle cx="15.700" cy="7" r="2.600"/><circle cx="8.300" cy="17" r="2.600"/>"#),
         "play" => (true, r#"<path stroke="black" stroke-width="2.2" stroke-linejoin="round" d="M7.4 5.200v13.600L18.600 12z"/>"#),
         "pause" => (true, r#"<rect x="6" y="4.500" width="4.200" height="15" rx="1.300"/><rect x="13.800" y="4.500" width="4.200" height="15" rx="1.300"/>"#),
         "next" => (true, r#"<path stroke="black" stroke-width="2.2" stroke-linejoin="round" d="M3.200 7.600v8.800L10.400 12zM13 7.600v8.800L20.200 12z"/>"#),

@@ -5,6 +5,7 @@ pub mod day;
 pub mod icons;
 pub mod input;
 pub mod living;
+pub mod look;
 pub mod menu;
 pub mod peek;
 pub mod quick;
@@ -18,6 +19,7 @@ pub use sheet::{close, start_key, toggle};
 use gpui::prelude::*;
 use gpui::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Brightness of text: what matters, what explains, what waits.
 pub const TEXT: f32 = 0.95;
@@ -28,6 +30,14 @@ pub const ROUND: f32 = 20.0;
 pub const CORNER: f32 = 12.0;
 /// From the edge of a panel to what is in it.
 pub const PAD: f32 = 18.0;
+
+/// How large text is, in hundredths.
+pub static TEXT_SIZE: AtomicU32 = AtomicU32::new(110);
+
+/// A size of text, as large as its reader wants it.
+pub fn pt(size: f32) -> gpui::Pixels {
+    px(size * TEXT_SIZE.load(Relaxed) as f32 / 100.)
+}
 
 pub fn ink(a: f32) -> Hsla {
     white().opacity(a)
@@ -54,11 +64,11 @@ pub fn card() -> Div {
 }
 
 pub fn title(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(SOFT)).child(text.into())
+    div().text_size(pt(13.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(SOFT)).child(text.into())
 }
 
 pub fn note(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).text_color(ink(SOFT)).child(text.into())
+    div().text_size(pt(12.)).text_color(ink(SOFT)).child(text.into())
 }
 
 /// A round button with nothing but a symbol.
@@ -69,5 +79,5 @@ pub fn button(id: impl Into<ElementId>, symbol: &str, size: f32) -> Stateful<Div
 /// A small button with words. `on` fills it with blue.
 pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     let (back, over) = if on { (blue(), blue().opacity(0.86)) } else { (ink(0.08), ink(0.14)) };
-    div().id(id).h(px(30.)).px(px(12.)).flex().flex_none().items_center().justify_center().gap(px(6.)).rounded_full().bg(back).cursor_pointer().hover(move |s| s.bg(over)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(if on { rgb(0x061022).into() } else { ink(TEXT) }).child(label.into())
+    div().id(id).h(px(30.)).px(px(12.)).flex().flex_none().items_center().justify_center().gap(px(6.)).rounded_full().bg(back).cursor_pointer().hover(move |s| s.bg(over)).text_size(pt(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(if on { rgb(0x061022).into() } else { ink(TEXT) }).child(label.into())
 }

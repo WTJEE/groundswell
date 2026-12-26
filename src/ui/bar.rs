@@ -3,55 +3,45 @@
 use super::*;
 use crate::hub::{Group, Hub, Panel};
 use crate::sys::{audio, desk::Screen, media};
-use std::sync::Arc;
-use std::time::Duration;
+use crate::sys::tray;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// One bar on one screen: the waves behind, everything else in front.
 pub struct Bar {
     hub: Entity<Hub>,
     deck: Entity<Deck>,
-    wave: Option<(Arc<RenderImage>, [f32; 3])>,
-    fresh: bool,
 }
 
 impl Bar {
     pub fn new(hub: Entity<Hub>, screen: Screen, cx: &mut Context<Self>) -> Self {
         let tide = hub.read(cx).tide.clone();
-        cx.observe(&tide, |this, tide, cx| {
-            // Still water needs no new picture.
-            if !tide.read(cx).calm() || this.fresh {
-                this.fresh = !tide.read(cx).calm();
-                this.wave = this.wave.take().map(|w| (w.0, [-1.0, w.1[1], w.1[2]]));
+        cx.observe(&tide, |_, _, cx| cx.notify()).detach();
+        let deck = cx.new(|cx| Deck::new(hub.clone(), screen, cx));
+        // Everything else is the matter of the deck.
+        let mut waves = hub.read(cx).keep.look.waves;
+        cx.observe(&hub, move |_, hub, cx| {
+            if std::mem::replace(&mut waves, hub.read(cx).keep.look.waves) != waves {
                 cx.notify();
             }
         })
         .detach();
-        cx.on_release(|this, cx| {
-            if let Some(w) = this.wave.take() {
-                cx.drop_image(w.0, None);
-            }
-        })
-        .detach();
-        let deck = cx.new(|cx| Deck::new(hub.clone(), screen, cx));
-        cx.observe(&hub, |_, _, cx| cx.notify()).detach();
-        Self { hub, deck, wave: None, fresh: true }
+        Self { hub, deck }
     }
 }
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
-        let (dust, tide) = (hub.keep.dust, hub.tide.clone());
+        let (waves, tide) = (hub.keep.look.waves > 0, hub.tide.clone());
         // In the stage the bar is a part of a larger window.
         let (w, h) = self.deck.read(cx).size;
-        let want = [w, h, window.scale_factor()];
-        if dust && self.wave.as_ref().is_none_or(|x| x.1 != want) {
-            let next = tide.update(cx, |t, _| t.draw(want[0], want[1], want[2]));
-            if let Some(old) = self.wave.replace((next, want)) {
-                cx.drop_image(old.0, None);
-            }
-        }
-        let wave = self.wave.as_ref().filter(|_| dust).map(|w| w.0.clone());
+        let scale = window.scale_factor();
+        let wave = waves.then(|| {
+            let (wave, old) = tide.update(cx, |t, _| t.show(w, h, scale));
+            old.into_iter().for_each(|p| cx.drop_image(p, None));
+            wave
+        });
         div()
             .size_full()
             .relative()
@@ -69,13 +59,52 @@ struct Deck {
     /// The program below the pointer. The number tells later timers whether they still matter.
     over: Option<String>,
     turn: usize,
+    moves: HashMap<String, Move>,
+    drawn: Instant,
+}
+
+/// Where the movements of an icon stand.
+#[derive(Default)]
+struct Move {
+    /// Lifted by the pointer, 0..1.
+    lift: f32,
+    /// Length of the line below it.
+    mark: f32,
+    /// When it was clicked.
+    hop: Option<Instant>,
+}
+
+impl Move {
+    const HOP: f32 = 0.34;
+
+    /// Goes on for `dt` seconds. Says whether there is more to come.
+    fn step(&mut self, over: bool, mark: f32, dt: f32) -> bool {
+        let near = |v: &mut f32, to: f32, close: f32, speed: f32| {
+            *v += (to - *v) * (1.0 - (-dt * speed).exp());
+            let more = (to - *v).abs() > close;
+            if !more {
+                *v = to;
+            }
+            more
+        };
+        let more = near(&mut self.lift, if over { 1.0 } else { 0.0 }, 0.01, 20.0) | near(&mut self.mark, mark, 0.2, 16.0);
+        self.hop = self.hop.filter(|h| h.elapsed().as_secs_f32() < Self::HOP);
+        more || self.hop.is_some()
+    }
+
+    /// Size and height above its place, in parts of the icon.
+    fn pose(&self) -> (f32, f32) {
+        let hop = self.hop.map_or(0.0, |h| (h.elapsed().as_secs_f32() / Self::HOP).min(1.0));
+        let down = (hop * std::f32::consts::PI).sin() * (1.0 - hop);
+        (1.0 + 0.17 * self.lift - 0.30 * down, 0.07 * self.lift)
+    }
 }
 
 impl Deck {
     fn new(hub: Entity<Hub>, screen: Screen, cx: &mut Context<Self>) -> Self {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
         let size = ((screen.all[2] - screen.all[0]) as f32 / screen.scale, (screen.all[3] - screen.top) as f32 / screen.scale);
-        Self { hub, screen, size, over: None, turn: 0 }
+        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
@@ -96,6 +125,7 @@ impl Deck {
             self.over = None;
         }
         self.turn += 1;
+        cx.notify();
         let turn = self.turn;
         let open = self.peeking(cx).is_some();
         cx.spawn(async move |this, cx| {
@@ -135,6 +165,8 @@ impl Deck {
 
     fn press(&mut self, g: &Group, new: bool, x: Pixels, cx: &mut Context<Self>) {
         self.turn += 1;
+        self.moves.entry(g.id.clone()).or_default().hop = Some(Instant::now());
+        cx.notify();
         let hub = self.hub.read(cx);
         match (&g.windows[..], &g.open) {
             ([], Some(open)) => hub.launch(open, false),
@@ -155,22 +187,23 @@ impl Deck {
         }
     }
 
+    /// Height of what stands on the bar.
+    fn inner(&self) -> f32 {
+        self.size.1 - if self.size.1 >= 46.0 { 8.0 } else { 6.0 }
+    }
+
     /// Something that stands on the bar.
     fn pill(&self) -> Div {
-        let h = self.size.1 - 6.0;
+        let h = self.inner();
         div().h(px(h)).flex().flex_none().items_center().rounded(px(h / 2.0)).bg(ground().opacity(0.97)).border_1().border_color(ink(0.09)).occlude()
     }
 
     fn program(&self, g: Group, picture: Option<crate::hub::Pair>, wide: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let h = self.size.1 - 8.0;
-        let side = if self.size.1 >= 46.0 { 26.0 } else { 22.0 };
+        let h = self.inner() - 2.0;
+        let side = self.hub.read(cx).keep.look.icon();
+        let (size, up, line) = self.moves.get(&g.id).map_or((1.0, 0.0, 0.0), |m| (m.pose().0, m.pose().1, m.mark));
         let open = self.hub.read(cx).open.as_ref().is_some_and(|o| matches!(&o.panel, Panel::Menu(Some(id)) | Panel::Peek(id) if *id == g.id));
-        let mark = match (g.windows.len(), g.front) {
-            (0, _) => None,
-            (_, true) => Some((14.0, blue())),
-            (1, _) => Some((4.0, ink(0.55))),
-            _ => Some((9.0, ink(0.55))),
-        };
+        let mark = (line > 0.5).then_some((line, if g.front { blue() } else { ink(0.55) }));
         let id = SharedString::from(g.id.clone());
         let (a, b, c, d) = (g.clone(), g.clone(), g.id.clone(), g.id.clone());
         div()
@@ -192,12 +225,18 @@ impl Deck {
                     // On whole pixels, or the icon turns soft.
                     let k = window.scale_factor();
                     let snap = |v: Pixels| px((f32::from(v) * k).round() / k);
-                    let b = Bounds::new(point(snap(b.origin.x), snap(b.origin.y)), b.size);
-                    _ = window.paint_image(b, b, Corners::default(), p.0, 0, false);
+                    if size == 1.0 && up == 0.0 {
+                        let b = Bounds::new(point(snap(b.origin.x), snap(b.origin.y)), b.size);
+                        _ = window.paint_image(b, b, Corners::default(), p.0, 0, false);
+                    } else {
+                        let (mid, full) = (b.center(), b.size.width * size);
+                        let b = Bounds::new(point(mid.x - full / 2.0, mid.y - b.size.height * up - full / 2.0), gpui::size(full, full));
+                        _ = window.paint_image(b, b, Corners::default(), p.1, 0, false);
+                    }
                 })
                 .size(px(side))
                 .into_any_element(),
-                None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(px(12.)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
+                None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(pt(12.)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
             })
             .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w) / 2.0)).w(px(w)).h(px(2.5)).rounded_full().bg(colour)))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.press(&a, e.modifiers().shift, e.position().x, cx)))
@@ -254,7 +293,7 @@ fn ring(part: f32, colour: Hsla) -> impl IntoElement {
 }
 
 fn words(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).whitespace_nowrap().child(text.into())
+    div().text_size(pt(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).whitespace_nowrap().child(text.into())
 }
 
 pub fn volume_icon(s: &audio::Sound) -> &'static str {
@@ -262,10 +301,12 @@ pub fn volume_icon(s: &audio::Sound) -> &'static str {
 }
 
 impl Render for Deck {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
         let (w, h) = self.size;
-        let inner = h - 6.0;
+        let inner = self.inner();
+        let look = hub.keep.look;
+        let glyph = (h * 0.36).round();
         let roomy = w >= 1500.0;
         let open = |p: &Panel| hub.open.as_ref().is_some_and(|o| o.panel == *p && o.monitor == self.screen.monitor);
         let part = |id: &'static str, on: bool| div().id(id).h(px(inner - 6.0)).px(px(9.)).flex().items_center().gap(px(8.)).rounded_full().cursor_pointer().when(on, |s| s.bg(ink(0.12))).hover(|s| s.bg(ink(0.10))).active(|s| s.bg(ink(0.16)));
@@ -282,7 +323,7 @@ impl Render for Deck {
                 .when(open(&Panel::Start), |s| s.bg(blue().opacity(0.22)))
                 .hover(|s| s.bg(blue().opacity(0.22)))
                 .active(|s| s.bg(blue().opacity(0.32)))
-                .child(icon("wave", 20., blue()))
+                .child(icon("wave", glyph + 4., blue()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Start, px(0.), cx))),
         );
 
@@ -291,8 +332,8 @@ impl Render for Deck {
         let load = self.pill().px(px(3.)).child(
             part("load", false)
                 .gap(px(9.))
-                .child(icon("chip", 16., ink(SOFT)))
-                .child(words(format!("{:.0}%", s.cpu * 100.0)).w(px(31.)))
+                .child(icon("chip", glyph, ink(SOFT)))
+                .child(words(format!("{:.0}%", s.cpu * 100.0)).w(pt(33.)))
                 .when(roomy, |d| d.child(curve(hub.load.iter().copied().collect())))
                 .child(div().w(px(1.)).h(px(14.)).bg(ink(0.12)))
                 .child(ring(s.memory, tight(s.memory)))
@@ -306,9 +347,9 @@ impl Render for Deck {
         let groups = hub.groups();
         let pictures: Vec<_> = groups.iter().map(|g| hub.icon(&g.id, g.open.as_deref())).collect();
         // Many programs move closer together before any of them disappears.
-        let wide = ((w - if roomy { 1080.0 } else { 760.0 }) / groups.len().max(1) as f32).clamp(28.0, if h >= 46.0 { 44.0 } else { 38.0 });
+        let wide = ((w - if roomy { 1080.0 } else { 760.0 }) / groups.len().max(1) as f32).clamp(look.icon() + 6.0, look.icon() + 17.0);
 
-        let song = hub.media.clone().filter(|_| roomy).map(|m| {
+        let song = hub.media.clone().filter(|_| roomy && look.song).map(|m| {
             let length = m.length.max(1.0);
             let done = (m.now() / length) as f32;
             self.pill()
@@ -344,8 +385,8 @@ impl Render for Deck {
         });
 
         let state = part("state", open(&Panel::Quick))
-            .child(icon(if s.network.as_ref().is_some_and(|n| n.1) { "wifi" } else { "cable" }, 16., ink(if s.network.is_some() { 0.86 } else { 0.35 })))
-            .child(icon(volume_icon(&hub.sound), 16., ink(0.86)))
+            .child(icon(if s.network.as_ref().is_some_and(|n| n.1) { "wifi" } else { "cable" }, glyph, ink(if s.network.is_some() { 0.86 } else { 0.35 })))
+            .child(icon(volume_icon(&hub.sound), glyph, ink(0.86)))
             .children(s.battery.map(|b| words(format!("{:.0}%", b.0 * 100.0))))
             .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.toggle(Panel::Quick, e.position().x, cx)))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
@@ -359,10 +400,65 @@ impl Render for Deck {
         let c = hub.clock;
         let day = crate::day::DAYS[crate::day::weekday(hub.today())];
         let clock = part("clock", open(&Panel::Day))
-            .child(div().text_size(px(12.5)).text_color(ink(SOFT)).whitespace_nowrap().child(format!("{} {}", &day[..3], c[2])))
+            .child(div().text_size(pt(12.5)).text_color(ink(SOFT)).whitespace_nowrap().child(format!("{} {}", &day[..3], c[2])))
             .child(words(format!("{:02}:{:02}", c[3], c[4])))
             .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx)));
-        let tray = button("tray", "expand", inner - 8.0).on_click(cx.listener(|this, _, _, cx| sheet::reveal(&this.hub, cx)));
+        // Unfolds the icons of what runs in the background, right here on the bar.
+        let unfolded = look.tray;
+        let arrow = button("tray", if unfolded { "right" } else { "back" }, inner - 8.0).on_click(cx.listener(move |this, _, _, cx| {
+            this.turn += 1;
+            close(&this.hub, cx);
+            this.hub.update(cx, |h, cx| h.set_look(|l| l.tray = !unfolded, cx));
+        }));
+        let arrow = (!hub.tray.is_empty()).then_some(arrow);
+        let small: Vec<_> = hub.tray.iter().filter(|_| unfolded).cloned().collect();
+        let small = small.into_iter().map(|(item, picture)| {
+            let (key, target) = (item.key.clone(), item.target);
+            div()
+                .id(SharedString::from(item.key))
+                .size(px(inner - 10.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink(0.11)))
+                .active(|s| s.bg(ink(0.17)))
+                .child(super::picture(picture, 0.).size(px(glyph)))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    this.turn += 1;
+                    close(&this.hub, cx);
+                    tray::press(target, if e.click_count() > 1 { tray::Press::Double } else { tray::Press::Left });
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.turn += 1;
+                    close(&this.hub, cx);
+                }))
+                // Its menu would vanish again if it came before the button is up.
+                .on_mouse_up(MouseButton::Right, move |_, _, _| tray::press(target, tray::Press::Right))
+                .on_hover(cx.listener(move |this, on: &bool, window, cx| this.hover(key.clone(), *on, window.mouse_position().x, cx)))
+        });
+        let small = small.collect::<Vec<_>>();
+
+        // Icons on their way.
+        let dt = self.drawn.elapsed().as_secs_f32().min(0.017);
+        self.drawn = Instant::now();
+        self.moves.retain(|id, _| groups.iter().any(|g| g.id == *id));
+        let mut more = false;
+        for g in &groups {
+            let mark = match (g.windows.len(), g.front) {
+                (0, _) => 0.0,
+                (_, true) => 16.0,
+                (1, _) => 5.0,
+                _ => 10.0,
+            };
+            more |= self.moves.entry(g.id.clone()).or_default().step(self.over.as_ref() == Some(&g.id), mark, dt);
+        }
+        if more {
+            window.request_animation_frame();
+        }
 
         let programs = self.pill().px(px(5.)).gap(px(2.)).children(groups.into_iter().zip(pictures).map(|(g, p)| self.program(g, p, wide, cx)).collect::<Vec<_>>());
         let side = |right: bool| div().flex_1().min_w_0().flex().items_center().gap(px(8.)).when(right, |d| d.justify_end());
@@ -378,9 +474,11 @@ impl Render for Deck {
                 close(&this.hub, cx);
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| this.toggle(Panel::Menu(None), e.position.x, cx)))
-            .child(side(false).child(begin).child(load))
-            .child(programs)
-            .child(side(true).children(message).children(song).child(self.pill().px(px(3.)).gap(px(1.)).child(tray).child(state).child(clock)))
+            .map(|d| {
+                let load = look.load.then_some(load);
+                if look.left { d.child(begin).child(programs).children(load) } else { d.child(side(false).child(begin).children(load)).child(programs) }
+            })
+            .child(side(true).children(message).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
     }
 }
 

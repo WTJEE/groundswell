@@ -18,8 +18,15 @@ To end it, right-click an empty spot on the bar and choose **Quit Groundswell**.
 - Your pinned programs, taken over from the Windows taskbar in the same order, and everything else that is open. The grouping comes from Windows itself, so it matches.
 - Rest on a program for live previews, right-click for its menu, middle-click for another window.
 - Processor and memory, the song that is playing, volume (turn the wheel over it), network, battery, clock.
+- Programs that run in the background unfold from the arrow beside the clock, right on the bar.
 - One bar on every screen. It steps aside for games and films in full screen.
-- Sound starts a wave in the middle that travels to both ends.
+- The sea of dust always moves a little. Sound starts a wave in the middle that travels to both ends.
+
+**Make it yours**
+
+<img src="docs/look.png" width="400" alt="Sizes of the bar, icons and text, the place of programs, and the waves">
+
+Right-click an empty spot on the bar: three sizes for the bar, its icons and all text, programs in the middle or on the left, and waves always, with music or never.
 
 **Start** (or the Windows key)
 - Type to find programs and files, or to search the web. Arrow keys and Enter are enough.
@@ -34,8 +41,9 @@ To end it, right-click an empty spot on the bar and choose **Quit Groundswell**.
 
 ## Good to know
 
-- **It changes nothing in Windows.** The Windows taskbar is only hidden, and Groundswell stands in the space it reserves, so no window moves. A second tiny process brings it back if Groundswell ever ends unexpectedly. By hand: `Groundswell.exe --restore`.
-- **The tray** still belongs to Windows. The arrow next to the network symbol brings the Windows taskbar back while you use it.
+- **It changes no setting of Windows.** The Windows taskbar is only hidden, and Groundswell stands in its place. If the bar is higher, it asks Windows for the difference, so windows end where the bar begins. A second tiny process gives everything back if Groundswell ever ends unexpectedly. By hand: `Groundswell.exe --restore`.
+- **Background programs** tell Groundswell about their icon, and Groundswell tells Windows. Those that run as administrator do not take clicks from it; **Show the Windows taskbar** in the menu of the bar helps there.
+- **It rests when you do.** The waves stop in battery saving, during a game or a film in full screen, and after a minute without a key or the mouse.
 - **Your data stays here.** Nothing is sent anywhere. The list of copied text lives in memory only and skips what password managers mark as secret. Pins, to-dos and plans are in `%APPDATA%\Groundswell\groundswell.json`.
 - **File names** are read when you first search and forgotten after three minutes without a search.
 - **Brightness** works for screens that can be controlled through their cable, and for laptop screens.

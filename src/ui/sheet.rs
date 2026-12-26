@@ -77,6 +77,7 @@ pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App)
         Panel::Start => cx.new(|cx| start::Start::new(hub, window, cx)).into(),
         Panel::Quick => cx.new(|cx| quick::Quick::new(hub, window, cx)).into(),
         Panel::Day => cx.new(|cx| day::Day::new(hub, window, cx)).into(),
+        Panel::Look => cx.new(|cx| look::Looks::new(hub, cx)).into(),
         Panel::Menu(target) => cx.new(|cx| menu::Menu::new(hub, target, window, cx)).into(),
         Panel::Peek(id) => cx.new(|cx| peek::Peek::new(hub, id, window, cx)).into(),
     }
@@ -87,17 +88,34 @@ pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
         Panel::Start => start::SIZE,
         Panel::Quick => quick::SIZE,
         Panel::Day => day::SIZE,
+        Panel::Look => look::SIZE,
         Panel::Menu(target) => menu::size(hub, target),
         Panel::Peek(id) => peek::size(hub, id),
     }
 }
 
-/// The ground every panel stands on.
-pub fn frame(id: impl Into<ElementId>, body: AnyView, small: bool) -> impl IntoElement {
+/// How a panel stands above the bar.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub small: bool,
+    /// Only as high as what is in it. The size from `measure` is the most it may take.
+    pub fits: bool,
+}
+
+pub fn shape(panel: &Panel) -> Shape {
+    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_)), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look) }
+}
+
+/// How long a panel takes to leave.
+pub const LEAVE: Duration = Duration::from_millis(130);
+
+/// The ground every panel stands on. It rises from behind the bar and sinks back there.
+pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits }: Shape, leaving: bool) -> impl IntoElement {
     let round = if small { 14. } else { ROUND };
     let shadow = |a, y: f32, blur: f32| BoxShadow { color: black().opacity(a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false };
     div()
-        .size_full()
+        .w_full()
+        .map(|d| if fits { d.flex_none().max_h_full() } else { d.h_full() })
         .relative()
         .rounded(px(round))
         .overflow_hidden()
@@ -107,17 +125,26 @@ pub fn frame(id: impl Into<ElementId>, body: AnyView, small: bool) -> impl IntoE
         .shadow(vec![shadow(0.42, 6., 18.), shadow(0.30, 1., 4.)])
         .font_family("Inter")
         .text_color(ink(TEXT))
-        .text_size(px(13.))
+        .text_size(pt(13.))
         .child(body)
         .occlude()
-        .with_animation(id, Animation::new(Duration::from_millis(if small { 110 } else { 190 })).with_easing(ease_out_quint()), move |e, t| e.opacity(t).top(px((1.0 - t) * if small { 5. } else { 14. })))
+        .with_animation(
+            ElementId::from((id.into(), if leaving { "leave" } else { "arrive" })),
+            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else { 300 })).with_easing(ease_out_quint()) },
+            move |e, t| {
+                let way = if small { 10. } else { 70. };
+                if leaving { e.opacity(1. - t).top(px(way * 0.5 * t)) } else { e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)) }
+            },
+        )
 }
 
 /// The window of a panel.
 struct Sheet {
     hub: Entity<Hub>,
     body: AnyView,
-    small: bool,
+    shape: Shape,
+    /// On its way out. Nobody counts on it any more.
+    leaving: bool,
     focus: FocusHandle,
     /// Where it stands now.
     spot: [i32; 4],
@@ -128,6 +155,9 @@ impl Render for Sheet {
         div()
             .id("sheet")
             .size_full()
+            .flex()
+            .flex_col()
+            .justify_end()
             .p(px(MARGIN))
             // The window ends where the bar begins.
             .pb(px(GAP / 2.))
@@ -140,7 +170,7 @@ impl Render for Sheet {
             // The shadow belongs to whatever is behind it.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
-            .child(frame("arrive", self.body.clone(), self.small))
+            .child(frame("panel", self.body.clone(), self.shape, self.leaving))
     }
 }
 
@@ -153,7 +183,17 @@ pub fn close(hub: &Entity<Hub>, cx: &mut App) {
             h.open.take()
         });
         if let Some(w) = open.and_then(|o| o.window) {
-            _ = w.update(cx, |_, window, _| window.remove_window());
+            if let Some(w) = w.downcast::<Sheet>() {
+                _ = w.update(cx, |sheet, _, cx| {
+                    sheet.leaving = true;
+                    cx.notify();
+                });
+            }
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(LEAVE).await;
+                _ = w.update(cx, |_, window, _| window.remove_window());
+            })
+            .detach();
         }
     });
 }
@@ -171,7 +211,7 @@ pub fn toggle(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut 
 /// Left, top, width and height of the window for a panel, in pixels of the screen.
 fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
     let (w, h) = measure(hub, panel);
-    let (w, h) = ((w + 2. * MARGIN) * s.scale, (h + MARGIN + GAP / 2.) * s.scale);
+    let (w, h) = ((w + 2. * MARGIN) * s.scale, ((h + MARGIN + GAP / 2.) * s.scale).min((s.top - s.all[1]) as f32));
     let (gap, margin) = (GAP * s.scale, MARGIN * s.scale);
     let (left, right) = (s.all[0] as f32 + gap - margin, s.all[2] as f32 - gap + margin - w);
     let top = (s.top as f32 - h).max(s.all[1] as f32);
@@ -197,7 +237,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
     let screens = desk::screens();
     let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
     let spot = spot(hub.read(cx), &panel, x, s);
-    let small = matches!(panel, Panel::Peek(_) | Panel::Menu(_));
+    let shape = shape(&panel);
     let focus = !matches!(panel, Panel::Peek(_)) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
     let (me, what) = (hub.clone(), panel.clone());
     hub.update(cx, |hub, cx| {
@@ -209,7 +249,10 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
         let body = view(&me, &what, window, cx);
         cx.new(|cx: &mut Context<Sheet>| {
             let mut was = false;
-            cx.observe_window_activation(window, move |this, window, cx| {
+            cx.observe_window_activation(window, move |this: &mut Sheet, window, cx| {
+                if this.leaving {
+                    return;
+                }
                 // A click anywhere else closes the panel.
                 if window.is_window_active() {
                     was = true;
@@ -224,6 +267,9 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
             }
             // The windows in a menu or a preview come and go.
             cx.observe_in(&me, window, move |this, hub, window, cx| {
+                if this.leaving {
+                    return;
+                }
                 let now = self::spot(hub.read(cx), &what, x, s);
                 if now != this.spot
                     && let Some(at) = hwnd(window)
@@ -233,7 +279,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
                 }
             })
             .detach();
-            Sheet { hub: me, body, small, focus, spot }
+            Sheet { hub: me, body, shape, leaving: false, focus, spot }
         })
     });
     let hub = hub.clone();
@@ -284,11 +330,11 @@ pub fn pointer_inside(hub: &Entity<Hub>, cx: &mut App) -> bool {
     .unwrap_or(false)
 }
 
-/// Brings the Windows taskbar back for as long as someone uses it.
+/// Brings the Windows taskbar of the main screen back for as long as someone uses it.
 pub fn reveal(hub: &Entity<Hub>, cx: &mut App) {
     close(hub, cx);
     let hub = hub.clone();
-    if hub.read(cx).demo {
+    if hub.read(cx).demo || hub.read(cx).revealed {
         return;
     }
     let set = |hub: &Entity<Hub>, on: bool, cx: &mut App| {
@@ -296,7 +342,7 @@ pub fn reveal(hub: &Entity<Hub>, cx: &mut App) {
             h.revealed = on;
             cx.notify();
         });
-        desk::taskbar(on);
+        desk::reveal(on);
     };
     set(&hub, true, cx);
     cx.spawn(async move |cx| {

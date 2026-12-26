@@ -45,6 +45,14 @@ pub struct Desktop {
     pub full: Vec<isize>,
 }
 
+impl Desktop {
+    /// Whether nothing but titles differs.
+    pub fn looks_like(&self, o: &Self) -> bool {
+        let win = |a: &Win, b: &Win| (a.hwnd, a.minimized, &a.id) == (b.hwnd, b.minimized, &b.id);
+        self.front == o.front && self.full == o.full && self.windows.len() == o.windows.len() && self.windows.iter().zip(&o.windows).all(|(a, b)| win(a, b))
+    }
+}
+
 /// Tells which program a window or a shortcut belongs to, exactly as the taskbar does.
 #[interface("de25675a-72de-44b4-9373-05170450c140")]
 unsafe trait IApplicationResolver: IUnknown {
@@ -351,5 +359,21 @@ fn favourites() -> Vec<u8> {
         let mut out = vec![0u8; n as usize];
         _ = RegGetValueW(HKEY_CURRENT_USER, key.ptr(), value.ptr(), RRF_RT_REG_BINARY, None, Some(out.as_mut_ptr() as *mut c_void), Some(&mut n));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_title_changes_nothing_on_the_bar() {
+        let win = |title: &str, minimized| Win { hwnd: 1, id: "a".into(), title: title.into(), exe: String::new(), minimized };
+        let with = |w, front| Desktop { windows: vec![w], front, full: vec![] };
+        let now = with(win("1 %", false), 1);
+        assert!(now.looks_like(&with(win("2 %", false), 1)));
+        assert!(!now.looks_like(&with(win("1 %", true), 1)));
+        assert!(!now.looks_like(&with(win("1 %", false), 2)));
+        assert!(!now.looks_like(&Desktop::default()));
     }
 }

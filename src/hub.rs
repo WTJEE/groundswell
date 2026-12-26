@@ -2,8 +2,8 @@
 
 use crate::day;
 use crate::dust::{self, Tide};
-use crate::keep::{Keep, Pin, Plan};
-use crate::sys::{self, Event, Pixels, Tx, apps, audio, desk, files, icons, keys, media, stats};
+use crate::keep::{Keep, Look, Pin, Plan};
+use crate::sys::{self, Event, Pixels, Tx, apps, audio, desk, files, icons, keys, media, stats, tray};
 use gpui::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,6 +20,8 @@ pub enum Panel {
     Menu(Option<String>),
     /// The windows of a program, below the pointer.
     Peek(String),
+    /// How the bar looks.
+    Look,
 }
 
 /// A program on the bar with its open windows.
@@ -82,6 +84,8 @@ pub struct Hub {
     /// Processor load, the latest last, 0..1.
     pub load: VecDeque<f32>,
     pub settings: desk::Settings,
+    /// Programs in the background, and their pictures.
+    pub tray: Vec<(tray::Item, Arc<RenderImage>)>,
     pub awake: bool,
     pub starts_with_windows: bool,
     /// What was copied, the latest first, and when. In memory only.
@@ -103,6 +107,13 @@ pub struct Hub {
     pub player: mpsc::Sender<media::Do>,
     pub finder: mpsc::Sender<(u64, String)>,
     painter: mpsc::Sender<icons::Want>,
+    /// How many pixels a point has on the main screen.
+    scale: f32,
+}
+
+/// The two sizes in which programs show their icon.
+fn sizes(look: &Look, scale: f32) -> icons::Sizes {
+    icons::Sizes((look.icon() * scale).round() as u32, (48.0 * scale).round() as u32)
 }
 
 fn paint(p: &Pixels) -> Arc<RenderImage> {
@@ -111,7 +122,7 @@ fn paint(p: &Pixels) -> Arc<RenderImage> {
 
 impl Hub {
     /// Starts everything that watches Windows.
-    pub fn new(demo: bool, sizes: icons::Sizes, cx: &mut Context<Self>) -> Self {
+    pub fn new(demo: bool, scale: f32, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let keep = if demo { Keep::default() } else { Keep::load() };
         let mut hub = Self {
@@ -130,6 +141,7 @@ impl Hub {
             stats: Default::default(),
             load: VecDeque::new(),
             settings: Default::default(),
+            tray: vec![],
             awake: false,
             starts_with_windows: !demo && desk::starts_with_windows(),
             clips: vec![],
@@ -144,10 +156,12 @@ impl Hub {
             desk: if demo { mpsc::channel().0 } else { desk::start(tx.clone()) },
             player: if demo { mpsc::channel().0 } else { media::start(tx.clone()) },
             finder: if demo { mpsc::channel().0 } else { files::start(tx.clone()) },
-            painter: icons::start(tx.clone(), sizes),
+            painter: icons::start(tx.clone(), sizes(&keep.look, scale)),
+            scale,
             tx: tx.clone(),
             keep,
         };
+        hub.apply_look();
         if demo {
             crate::demo::fill(&mut hub);
         } else {
@@ -159,7 +173,10 @@ impl Hub {
             apps::watch(tx.clone());
             apps::list(tx.clone());
             stats::start(tx.clone());
-            sys::clip::start(tx);
+            sys::clip::start(tx.clone());
+            if !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst) || std::env::var_os("GROUNDSWELL_TRAY").is_some() {
+                tray::start(tx);
+            }
             _ = hub.desk.send(desk::Do::Look);
         }
         cx.spawn(async move |this, cx| {
@@ -175,6 +192,16 @@ impl Hub {
             }
         })
         .detach();
+        // The sea never lies quite still, unless nobody is there to see it.
+        cx.spawn(async move |this, cx| {
+            let mut pause = 50;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(pause)).await;
+                let Ok(next) = this.update(cx, |this, cx| this.drift(cx)) else { return };
+                pause = next;
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1000)).await;
@@ -187,9 +214,58 @@ impl Hub {
         hub
     }
 
+    /// Moves the waves while nothing can be heard. Returns how long to wait, in milliseconds.
+    fn drift(&mut self, cx: &mut Context<Self>) -> u64 {
+        let saving = self.stats.battery.is_some_and(|b| !b.1) && self.settings.mode == desk::Mode::Saving;
+        let away = !self.desktop.full.is_empty() || saving || !self.demo && desk::idle() > 60;
+        if self.keep.look.waves < 2 || away {
+            return 700;
+        }
+        self.tide.update(cx, |t, cx| {
+            if t.drift() {
+                cx.notify();
+            }
+        });
+        Tide::DRIFT.as_millis() as u64
+    }
+
+    /// Puts the sizes where everyone can see them.
+    fn apply_look(&self) {
+        let l = &self.keep.look;
+        desk::HIGH.store(l.high() as u32, std::sync::atomic::Ordering::SeqCst);
+        crate::ui::TEXT_SIZE.store((l.text() * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_look(&mut self, f: impl FnOnce(&mut Look), cx: &mut Context<Self>) {
+        let before = self.keep.look.icon();
+        f(&mut self.keep.look);
+        self.apply_look();
+        self.save();
+        if self.keep.look.icon() != before {
+            // Sharp only at the size they were made for.
+            self.painter = icons::start(self.tx.clone(), sizes(&self.keep.look, self.scale));
+            self.asked.borrow_mut().clear();
+            let known: Vec<_> = self.groups().into_iter().map(|g| (g.id, g.open)).collect();
+            for (id, open) in known {
+                self.ask(&id, open.as_deref());
+            }
+            // The others are looked up again when they are needed.
+            let bar = self.asked.borrow().clone();
+            let old: Vec<String> = self.icons.keys().filter(|k| !bar.contains(*k)).cloned().collect();
+            for (a, b) in old.iter().filter_map(|k| self.icons.remove(k)) {
+                cx.drop_image(a, None);
+                cx.drop_image(b, None);
+            }
+        }
+        cx.notify();
+    }
+
     fn hear(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Level(v) => {
+                if self.keep.look.waves == 0 {
+                    return;
+                }
                 // The waves are drawn without the rest.
                 self.tide.update(cx, |t, cx| {
                     t.hear(v);
@@ -204,7 +280,12 @@ impl Hub {
                         self.order.push(w.id.clone());
                     }
                 }
+                let same = self.desktop.looks_like(&d);
                 self.desktop = d;
+                // Some programs count in their title. Only a preview or a menu shows that.
+                if same && !matches!(self.open.as_ref().map(|o| &o.panel), Some(Panel::Peek(_) | Panel::Menu(_))) {
+                    return;
+                }
             }
             Event::Apps(a) => self.apps = a,
             Event::Icon(id, i) => {
@@ -232,6 +313,19 @@ impl Hub {
                 self.stats = s;
             }
             Event::Settings(s) => self.settings = s,
+            Event::Tray(items) => {
+                let mut old = std::mem::take(&mut self.tray);
+                for i in items {
+                    let Some(p) = &i.picture else { continue };
+                    let same = |o: &(tray::Item, Arc<RenderImage>)| o.0.picture.as_ref().is_some_and(|q| Arc::ptr_eq(&q.bgra, &p.bgra));
+                    let picture = match old.iter().position(same) {
+                        Some(at) => old.swap_remove(at).1,
+                        None => paint(p),
+                    };
+                    self.tray.push((i, picture));
+                }
+                old.into_iter().for_each(|o| cx.drop_image(o.1, None));
+            }
             Event::Copied(text) => {
                 self.clips.retain(|c| c.0 != text);
                 self.clips.insert(0, (text, Instant::now()));
@@ -319,12 +413,16 @@ impl Hub {
         if let Some(i) = self.icons.get(id) {
             return Some(i.clone());
         }
+        self.ask(id, open);
+        None
+    }
+
+    fn ask(&self, id: &str, open: Option<&str>) {
         if self.asked.borrow_mut().insert(id.to_string()) {
             let mut places = vec![format!("shell:AppsFolder\\{id}")];
             places.extend(open.map(str::to_string));
             _ = self.painter.send((id.to_string(), places));
         }
-        None
     }
 
     /// What stands on the bar: pinned programs first, then the others that are open.
@@ -349,6 +447,10 @@ impl Hub {
     }
 
     pub fn group(&self, id: &str) -> Option<Group> {
+        // An icon of the tray has a name and nothing else.
+        if let Some((t, _)) = self.tray.iter().find(|t| t.0.key == id) {
+            return Some(Group { id: id.into(), name: t.tip.lines().next().unwrap_or_default().into(), open: None, pinned: false, windows: vec![], front: false });
+        }
         self.groups().into_iter().find(|g| g.id.eq_ignore_ascii_case(id))
     }
 
@@ -449,12 +551,6 @@ impl Hub {
     pub fn use_win_key(&mut self, on: bool, cx: &mut Context<Self>) {
         self.keep.win_key = on;
         keys::WIN_KEY.store(on, std::sync::atomic::Ordering::Relaxed);
-        self.save();
-        cx.notify();
-    }
-
-    pub fn show_dust(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.keep.dust = on;
         self.save();
         cx.notify();
     }
