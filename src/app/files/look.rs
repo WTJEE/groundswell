@@ -30,7 +30,7 @@ enum Shows {
 }
 
 pub struct Look {
-    path: PathBuf,
+    pub path: PathBuf,
     item: Item,
     turn: u64,
     shows: Shows,
@@ -67,7 +67,7 @@ fn lines(bytes: &[u8]) -> Option<Vec<SharedString>> {
 
 fn read_text(path: &Path) -> Option<Part> {
     let mut bytes = vec![];
-    std::fs::File::open(path).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
+    std::fs::File::open(folder::real(path)).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
     let more = bytes.len() as u64 == MOST;
     Some(Part::Text(lines(&bytes)?, more))
 }
@@ -146,6 +146,7 @@ impl Files {
                 Group::Picture if demo => Some(Part::Picture(demo::picture(&plain(&path), side.min(1200)))),
                 _ if demo => None,
                 Group::Text => read_text(&path),
+                _ if folder::odd(&path) => None,
                 _ if kinds::has_inside(&ext) => {
                     com_shell();
                     icons::thumbnail(&path.to_string_lossy(), side.clamp(256, 2048)).map(Part::Picture)
@@ -243,7 +244,6 @@ impl Files {
                     .gap(px(10.))
                     .child(div().flex_1().min_w_0().child(div().truncate().text_size(pt(14.)).font_weight(FontWeight::SEMIBOLD).child(plain(&l.path))).child(note(facts).pt(px(2.)).truncate()))
                     .child(chip("look-open", "Open", false).on_click(cx.listener(|this, _, window, cx| {
-                        this.shut_look(cx);
                         this.act(Act::Open, window, cx);
                     }))),
             )

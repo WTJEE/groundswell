@@ -162,7 +162,7 @@ impl Files {
                 words += &format!(", {}", kinds::size(t.picked.bytes));
             }
         }
-        let said = self.rename.as_ref().and_then(|r| r.trouble).map(|why| (SharedString::from(why), true, false)).or_else(|| self.note.as_ref().map(|n| (n.text.clone(), n.bad, n.undo)));
+        let said = self.rename.as_ref().and_then(|r| r.trouble).map(|why| (SharedString::from(why), true, None)).or_else(|| self.note.as_ref().map(|n| (n.text.clone(), n.bad, n.undo)));
         div()
             .flex_none()
             .h(px(32.))
@@ -182,7 +182,7 @@ impl Files {
                     .items_center()
                     .gap(px(10.))
                     .child(div().min_w_0().truncate().text_color(if bad { rgb(0xFF8E7C).into() } else { ink(0.8) }).child(text))
-                    .when(undo, |d| d.child(link("undo", "Undo").on_click(cx.listener(|this, _, window, cx| this.act(Act::Undo, window, cx)))))
+                    .when_some(undo, |d, id| d.child(link("undo", "Undo").on_click(cx.listener(move |this, _, window, cx| this.act(Act::UndoThis(id), window, cx)))))
             }))
     }
 }

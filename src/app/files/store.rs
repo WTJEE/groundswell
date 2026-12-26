@@ -4,6 +4,7 @@ use crate::keep;
 use crate::sys::folder::{By, Sort};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,14 +65,73 @@ impl Store {
         self
     }
 
-    pub fn save(&self) {
+    /// What another window wrote in the meantime, and on top of it only what was changed in
+    /// this one since `base`.
+    fn onto(&self, base: &Self, now: Self) -> Self {
+        fn newer<T: Clone + PartialEq>(mine: &T, base: &T, now: T) -> T {
+            if mine == base { now } else { mine.clone() }
+        }
+        let mut pinned = now.pinned;
+        pinned.retain(|p| self.pinned.contains(p) || !base.pinned.contains(p));
+        for p in &self.pinned {
+            if !base.pinned.contains(p) && !pinned.contains(p) {
+                pinned.push(p.clone());
+            }
+        }
+        Self {
+            grid: newer(&self.grid, &base.grid, now.grid),
+            sort: newer(&self.sort, &base.sort, now.sort),
+            hidden: newer(&self.hidden, &base.hidden, now.hidden),
+            pinned,
+            window: newer(&self.window, &base.window, now.window),
+            text: newer(&self.text, &base.text, now.text),
+            picture: newer(&self.picture, &base.picture, now.picture),
+            columns: newer(&self.columns, &base.columns, now.columns),
+            side: newer(&self.side, &base.side, now.side),
+        }
+    }
+}
+
+/// Writes the settings. Several windows may be open, and none undoes what another one kept.
+pub struct Keeper(Mutex<Store>);
+
+impl Keeper {
+    /// `read` is what this window began with.
+    pub fn new(read: &Store) -> Self {
+        Self(Mutex::new(read.clone()))
+    }
+
+    fn base(&self) -> MutexGuard<'_, Store> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands out the pinned folders of all windows.
+    pub fn save(&self, mine: &Store) -> Vec<PathBuf> {
+        let mut base = self.base();
+        if *mine == *base {
+            return mine.pinned.clone();
+        }
+        let all = mine.onto(&base, Store::load());
+        all.write();
+        *base = mine.clone();
+        all.pinned
+    }
+
+    /// The window shows these from now on.
+    pub fn pinned(&self, all: &[PathBuf]) {
+        self.base().pinned = all.to_vec();
+    }
+}
+
+impl Store {
+    fn write(&self) {
         let Some(path) = file() else { return };
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             // A power cut leaves either the old file or the new one.
-            let new = path.with_extension("new");
+            let new = path.with_extension(format!("{}.new", std::process::id()));
             std::fs::write(&new, serde_json::to_vec_pretty(self)?)?;
             std::fs::rename(new, &path)
         };
@@ -90,5 +150,17 @@ mod tests {
         let s: Store = serde_json::from_str(r#"{"text": 9000, "picture": 1.0, "columns": [1, 2, 9999], "unknown": 1}"#).unwrap();
         let s = s.sane();
         assert_eq!((s.text, s.picture, s.columns), (150, 72., [60., 60., 400.]));
+    }
+
+    #[test]
+    fn two_windows_keep_what_each_changed() {
+        let pins = |l: &[&str]| l.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        let base = Store { pinned: pins(&["a", "b"]), ..Default::default() };
+        let one = Store { pinned: pins(&["b", "one"]), text: 120, ..base.clone() };
+        let two = Store { pinned: pins(&["a", "b", "two"]), grid: true, ..base.clone() };
+        let file = two.onto(&base, one.onto(&base, base.clone()));
+        assert_eq!((file.pinned.clone(), file.text, file.grid), (pins(&["b", "one", "two"]), 120, true));
+        // A window that changed nothing changes nothing.
+        assert_eq!(base.onto(&base, file.clone()), file);
     }
 }

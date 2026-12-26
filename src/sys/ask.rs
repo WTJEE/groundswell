@@ -2,7 +2,8 @@
 //! the choice of a program. All of it may be slow or load the code of other programs, so each
 //! runs on a thread of its own with a window nobody sees.
 
-use super::{act, com_shell, drag, thread, wide};
+use super::act::{self, Stop};
+use super::{com_shell, drag, thread, wide};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -51,8 +52,11 @@ fn listen(least: Duration, busy: impl Fn() -> bool) {
     }
 }
 
+/// Takes the words for what went wrong.
+pub type Say = Box<dyn FnOnce(String) + Send>;
+
 /// Runs `f` with a window for the shell to hang its own on, above ours.
-fn beside(owner: isize, f: impl FnOnce(HWND) -> Result<()> + Send + 'static) {
+fn beside(owner: isize, say: Say, f: impl FnOnce(HWND) -> std::result::Result<(), Stop> + Send + 'static) {
     thread("shell", move || unsafe {
         com_shell();
         // Whatever the shell starts counts itself in here until it is done.
@@ -63,7 +67,7 @@ fn beside(owner: isize, f: impl FnOnce(HWND) -> Result<()> + Send + 'static) {
             _ = SHSetThreadRef(life.as_ref());
         }
         let alone = count.read_volatile();
-        let run = || -> Result<()> {
+        let run = || -> std::result::Result<(), Stop> {
             let module = GetModuleHandleW(None)?;
             let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: w!("GroundswellShell"), ..Default::default() };
             RegisterClassW(&class);
@@ -73,16 +77,16 @@ fn beside(owner: isize, f: impl FnOnce(HWND) -> Result<()> + Send + 'static) {
             _ = DestroyWindow(h);
             done
         };
-        if let Err(e) = run() {
-            eprintln!("The shell refused: {e}");
+        if let Some(why) = run().err().and_then(Stop::say) {
+            say(why);
         }
         _ = SHSetThreadRef(None);
     });
 }
 
 /// The menu of Windows for these files, at the pointer.
-pub fn menu(owner: isize, files: Vec<PathBuf>, folder: PathBuf) {
-    beside(owner, move |h| unsafe {
+pub fn menu(owner: isize, files: Vec<PathBuf>, folder: PathBuf, say: Say) {
+    beside(owner, say, move |h| unsafe {
         let items = act::items(&files)?;
         let menu: IContextMenu = items.BindToHandler(None, &BHID_SFUIObject)?;
         let popup = CreatePopupMenu()?;
@@ -118,35 +122,41 @@ pub fn menu(owner: isize, files: Vec<PathBuf>, folder: PathBuf) {
         };
         let done = run();
         _ = DestroyMenu(popup);
-        done
+        Ok(done?)
     });
 }
 
-pub fn properties(owner: isize, files: Vec<PathBuf>) {
-    beside(owner, move |h| unsafe {
+pub fn properties(owner: isize, files: Vec<PathBuf>, say: Say) {
+    beside(owner, say, move |h| unsafe {
+        act::items(&files)?;
         match &files[..] {
-            [one] => SHObjectProperties(Some(h), SHOP_FILEPATH, wide(&one.to_string_lossy()).ptr(), PCWSTR::null()).ok(),
-            all => SHMultiFileProperties(&drag::data(all)?, 0),
+            [one] => SHObjectProperties(Some(h), SHOP_FILEPATH, wide(&one.to_string_lossy()).ptr(), PCWSTR::null()).ok()?,
+            all => SHMultiFileProperties(&drag::data(all)?, 0)?,
         }
+        Ok(())
     });
 }
 
 /// Lets the person choose a program for a file.
-pub fn open_with(owner: isize, file: PathBuf) {
-    beside(owner, move |h| unsafe {
+pub fn open_with(owner: isize, file: PathBuf, say: Say) {
+    beside(owner, say, move |h| unsafe {
+        act::items(std::slice::from_ref(&file))?;
         let file = wide(&file.to_string_lossy());
-        SHOpenWithDialog(Some(h), &OPENASINFO { pcszFile: file.ptr(), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION })
+        SHOpenWithDialog(Some(h), &OPENASINFO { pcszFile: file.ptr(), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION })?;
+        Ok(())
     });
 }
 
 /// Opens a file the way a double click in the Explorer does, in its own folder.
-pub fn open(file: PathBuf) {
-    beside(0, move |_| unsafe {
+pub fn open(file: PathBuf, say: Say) {
+    beside(0, say, move |h| unsafe {
+        act::items(std::slice::from_ref(&file))?;
         let folder = wide(&file.parent().unwrap_or(&file).to_string_lossy());
         let done = ShellExecuteW(None, PCWSTR::null(), wide(&file.to_string_lossy()).ptr(), None, folder.ptr(), SW_SHOWNORMAL);
         // Without a program for it, the person may choose one.
         if done.0 as usize == 31 {
-            open_with(0, file);
+            let file = wide(&file.to_string_lossy());
+            SHOpenWithDialog(Some(h), &OPENASINFO { pcszFile: file.ptr(), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION })?;
         }
         Ok(())
     });

@@ -1,5 +1,6 @@
 //! Icons and thumbnails for what is on the screen right now, and for nothing else.
 
+use super::folder::odd;
 use super::icons::{self, Icon, Sizes};
 use super::{Pixels, com_shell, thread};
 use std::collections::HashMap;
@@ -96,6 +97,8 @@ impl Painter {
                     l.at_work.push(next.clone());
                     drop(l);
                     let made = match &next {
+                        // It would be the picture of another file.
+                        Whose::Own(path) | Whose::Inside(path, ..) if odd(path) => None,
                         Whose::Kind(ext) => icons::of_kind(ext, sizes).map(Picture::Icon),
                         Whose::Own(path) => icons::load(&path.to_string_lossy(), sizes).map(Picture::Icon),
                         Whose::Inside(path, _, side) => icons::thumbnail(&path.to_string_lossy(), *side).map(Picture::Inside),
