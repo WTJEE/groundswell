@@ -43,8 +43,9 @@ pub fn start(tx: Tx, sizes: Sizes) -> mpsc::Sender<Want> {
     ask
 }
 
-pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
-    let full = unsafe {
+/// The icon at a size, or at 48 if it has nothing better.
+fn full(place: &str, n: u32) -> Option<RgbaImage> {
+    unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(wide(place).ptr(), None).ok()?;
         let get = |n: i32| {
             let bitmap = factory.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY).ok()?;
@@ -52,10 +53,14 @@ pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
             _ = DeleteObject(bitmap.into());
             picture
         };
-        let full = get(sizes.1.max(48) as i32)?;
+        let p = get(n.max(48) as i32)?;
         // Above 48 Windows draws a frame around icons that are too small.
-        trim(if full.width() > 48 && framed(&full) { get(48).unwrap_or(full) } else { full })
-    };
+        Some(if n > 48 && framed(&p) { get(48).unwrap_or(p) } else { p })
+    }
+}
+
+pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
+    let full = trim(full(place, sizes.1)?);
     let fit = |n: u32| {
         let mut p = imageops::resize(&full, n, n, imageops::FilterType::CatmullRom);
         // The colours were multiplied by how solid they are, which GPUI does itself.
@@ -70,12 +75,11 @@ pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
     Some(Icon { small: fit(sizes.0), big: fit(sizes.1) })
 }
 
-/// Whether there is a line all around the edge and nothing right inside of it.
+/// Whether there is a faint line all around the edge, which no icon has of its own.
 fn framed(p: &RgbaImage) -> bool {
     let (w, h) = p.dimensions();
-    let ring = |d: u32| (d..w - d).flat_map(move |x| [(x, d), (x, h - 1 - d)]).chain((d..h - d).flat_map(move |y| [(d, y), (w - 1 - d, y)]));
-    let solid = |d: u32| ring(d).filter(|&(x, y)| p.get_pixel(x, y).0[3] > 8).count() as f32 / ring(d).count() as f32;
-    w > 16 && h > 16 && (0..3).any(|d| solid(d) > 0.9) && (1..6).any(|d| solid(d) < 0.02)
+    let edge = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+    edge.filter(|&(x, y)| (8..128).contains(&p.get_pixel(x, y).0[3])).count() as u32 * 10 > (w + h) * 2 * 7
 }
 
 /// Some programs only have a small icon, which Windows puts in the middle of a large empty one.
@@ -123,11 +127,24 @@ mod tests {
 
     #[test]
     fn a_frame_is_not_part_of_an_icon() {
-        let (line, none) = (Rgba([90, 90, 90, 255]), Rgba([0, 0, 0, 0]));
-        let edge = |x: u32, y: u32, d: u32| x.min(y).min(55 - x).min(55 - y) == d;
-        let inside = |x: u32, y: u32| (12..44).contains(&x) && (12..44).contains(&y);
-        assert!(framed(&RgbaImage::from_fn(56, 56, |x, y| if edge(x, y, 0) || inside(x, y) { line } else { none })));
-        assert!(!framed(&RgbaImage::from_fn(56, 56, |x, y| if inside(x, y) { line } else { none })));
-        assert!(!framed(&RgbaImage::from_pixel(56, 56, line)));
+        let (icon, line, none) = (Rgba([90, 90, 90, 255]), Rgba([160, 160, 160, 48]), Rgba([0, 0, 0, 0]));
+        let edge = |x: u32, y: u32| x.min(y).min(55 - x).min(55 - y) == 0;
+        let inside = |x: u32, y: u32| (4..52).contains(&x) && (12..44).contains(&y);
+        assert!(framed(&RgbaImage::from_fn(56, 56, |x, y| if edge(x, y) { line } else if inside(x, y) { icon } else { none })));
+        assert!(!framed(&RgbaImage::from_fn(56, 56, |x, y| if inside(x, y) { icon } else { none })));
+        assert!(!framed(&RgbaImage::from_pixel(56, 56, icon)));
+    }
+
+    /// Looks at the real icons of this computer.
+    #[test]
+    #[ignore]
+    fn no_icon_comes_with_a_frame() {
+        super::super::com_shell();
+        for n in [48, 49, 56, 64, 80, 96, 128] {
+            for place in ["shell:AppsFolder\\Microsoft.Windows.Explorer", "C:\\Windows\\notepad.exe", "C:\\Windows\\regedit.exe", "C:\\Windows\\System32\\cmd.exe"] {
+                let p = super::full(place, n).unwrap();
+                assert!(!framed(&p), "{place} at {n}");
+            }
+        }
     }
 }
