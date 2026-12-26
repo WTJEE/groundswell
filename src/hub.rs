@@ -232,7 +232,9 @@ impl Hub {
         .detach();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                // Right after the clock moved on, so that no second is left out.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                cx.background_executor().timer(Duration::from_millis(1010 - now.subsec_millis() as u64)).await;
                 if this.update(cx, |this, cx| this.second(cx)).is_err() {
                     return;
                 }

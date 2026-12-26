@@ -18,6 +18,7 @@ use sys::desk::{self, Screen};
 use ui::bar::Bar;
 use ui::sheet;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -238,7 +239,11 @@ fn stand(all: &Entity<Bars>, hub: &Entity<Hub>, moved: &[isize], cx: &mut App) {
     // Moving a window makes GPUI ask for the app again, so that waits until it is free.
     cx.spawn(async move |_| {
         for (h, s, top) in places {
-            unsafe { _ = SetWindowPos(HWND(h.0), None, s.all[0], top, s.all[2] - s.all[0], s.all[3] - top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER) };
+            unsafe {
+                _ = SetWindowPos(HWND(h.0), None, s.all[0], top, s.all[2] - s.all[0], s.all[3] - top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                // Drawn right away, so that the bar is not seen in its old place within the new window.
+                _ = RedrawWindow(Some(HWND(h.0)), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
             if moved.contains(&s.monitor) {
                 desk::reserve(h.0 as isize, &s);
             }

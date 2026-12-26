@@ -451,6 +451,9 @@ mod tests {
             (0..60).for_each(|_| f());
             println!("{name}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 60.0);
         };
+        let mut high = Tide::default();
+        (0..200).for_each(|i| high.hear((i as f32 * 0.3).sin().abs()));
+        time("bar 1920, 96 high", Box::new(move || drop(high.draw(1920.0, 96.0, 1.0))));
         time("bar 1920", Box::new(move || drop(tide.draw(1920.0, 40.0, 1.0))));
         time("head", Box::new(|| drop(head(170.0, 170.0, 1.0, 3.0))));
         time("hills", Box::new(|| drop(hills(640.0, 120.0, 1.0, 3.0))));
