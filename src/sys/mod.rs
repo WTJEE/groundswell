@@ -1,7 +1,9 @@
 //! Everything Groundswell asks of Windows. Each part runs on a thread of its own and
 //! reports what changed; the interface never waits for any of them.
 
+pub mod act;
 pub mod apps;
+pub mod ask;
 pub mod audio;
 pub mod bin;
 pub mod boot;
@@ -11,10 +13,14 @@ pub mod dib;
 pub mod disk;
 pub mod drag;
 pub mod files;
+pub mod folder;
 pub mod icons;
 pub mod keys;
 pub mod load;
 pub mod media;
+pub mod paste;
+pub mod pictures;
+pub mod places;
 pub mod procs;
 pub mod safe;
 pub mod shots;

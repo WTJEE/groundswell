@@ -54,6 +54,13 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Marks a part of the text, given in bytes.
+    pub fn select(&mut self, part: Range<usize>, cx: &mut Context<Self>) {
+        self.selection = part;
+        self.reversed = false;
+        cx.notify();
+    }
+
     fn cursor(&self) -> usize {
         if self.reversed { self.selection.start } else { self.selection.end }
     }
