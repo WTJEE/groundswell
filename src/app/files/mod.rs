@@ -17,7 +17,7 @@ mod store;
 mod top;
 
 use crate::sys::act::{Done, Job};
-use crate::sys::folder::{self, DIR, Folder, How, News, Reader, Rows, Trouble};
+use crate::sys::folder::{self, DIR, Folder, How, News, Reader, Rows, Trouble, fold};
 use crate::sys::pictures::{Picture, Whose};
 use crate::sys::places::{self, Drive, Place};
 use crate::sys::{paste, thread};
@@ -31,7 +31,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use store::Store;
+use store::{Keeper, Store};
 
 /// How large the window was.
 pub fn size() -> Size<Pixels> {
@@ -49,7 +49,12 @@ pub enum Word {
     Places(Vec<Place>),
     Drives(Vec<Drive>),
     Picture(Whose, Picture),
-    Done(u64, Job, Done, bool),
+    Done(u64, Job, Done, Option<usize>),
+    /// Finds of a search after files were changed.
+    Mended(u64, u64, Arc<Folder>, Rows),
+    /// The pinned folders that were written, and those that all windows have together.
+    Pinned(Vec<PathBuf>, Vec<PathBuf>),
+    Trouble(String),
     /// What was cut and the number of the clipboard then, what to say, and whether it is bad.
     Copied(Option<(HashSet<PathBuf>, u32)>, String, bool),
     Paste(u64, paste::Files, u32, PathBuf),
@@ -77,6 +82,10 @@ struct Find {
     /// Set while the folders below are or were searched.
     deep: Option<Arc<AtomicBool>>,
     going: bool,
+    /// What the finds have in common.
+    typed: String,
+    /// What was moved while the search was going on.
+    late: Vec<(PathBuf, PathBuf)>,
     _heard: Subscription,
 }
 
@@ -86,6 +95,24 @@ impl Drop for Find {
             stop.store(true, Relaxed);
         }
     }
+}
+
+/// What to select once it is there. It is forgotten as soon as somebody selects something.
+struct Wish {
+    paths: Vec<PathBuf>,
+    /// To be named then.
+    name: bool,
+    /// The folder may not know of new files yet, but it hears of them before this.
+    until: Option<Instant>,
+}
+
+/// What can be taken back.
+struct Undo {
+    id: u64,
+    /// None if nothing of it can.
+    job: Option<Job>,
+    /// How many files were replaced. What was in them is gone.
+    replaced: usize,
 }
 
 pub struct Tab {
@@ -110,8 +137,7 @@ pub struct Tab {
     forward: Vec<Step>,
     /// Where to be once the folder is there.
     top: Option<Pixels>,
-    /// What to select once it is there, and whether to name it then.
-    wait: Option<(Vec<PathBuf>, bool)>,
+    wait: Option<Wish>,
     find: Option<Find>,
 }
 
@@ -132,9 +158,14 @@ impl Tab {
         Step { path: self.path.clone(), top: self.scroll.0.borrow().base_handle.offset().y, cursor: self.cursor.filter(|i| (*i as usize) < self.folder.items.len()).map(|i| self.folder.path(i as usize)) }
     }
 
+    fn pick_none(&mut self) {
+        self.wait = None;
+        self.picked.clear();
+    }
+
     /// Selects one row and nothing else.
     fn pick_one(&mut self, item: u32) {
-        self.picked.clear();
+        self.pick_none();
         self.picked.set(&self.folder, item, true);
         (self.cursor, self.anchor) = (Some(item), Some(item));
     }
@@ -142,6 +173,7 @@ impl Tab {
     /// Selects from where the selection began to this row.
     fn pick_to(&mut self, row: usize, add: bool) {
         let from = self.anchor.and_then(|a| self.row_of(a)).unwrap_or(row);
+        self.wait = None;
         if !add {
             self.picked.clear();
         }
@@ -149,6 +181,24 @@ impl Tab {
         shown[from.min(row)..=from.max(row)].iter().for_each(|i| self.picked.set(&self.folder, *i, true));
         self.cursor = shown.get(row).copied();
         self.anchor = shown.get(from).copied();
+    }
+
+    /// Shows these rows. What nobody can see any more is not selected either, so that nothing
+    /// happens to it.
+    fn show(&mut self, rows: Rows) {
+        self.rows = rows;
+        if self.rows.shown.len() == self.folder.items.len() {
+            return;
+        }
+        self.picked = self.picked.among(&self.folder, &self.rows.shown);
+        self.cursor = self.cursor.filter(|c| self.row_of(*c).is_some());
+        self.anchor = self.anchor.filter(|a| self.row_of(*a).is_some());
+    }
+
+    /// The item with this path.
+    fn at(&self, path: &Path) -> Option<u32> {
+        let is = |i: &u32| self.folder.path(*i as usize) == path;
+        self.cursor.filter(|c| (*c as usize) < self.folder.items.len() && is(c)).or_else(|| (0..self.folder.items.len() as u32).find(is))
     }
 }
 
@@ -169,7 +219,8 @@ struct Ask {
 struct Note {
     text: SharedString,
     bad: bool,
-    undo: bool,
+    /// What the word beside it takes back.
+    undo: Option<u64>,
 }
 
 /// What the pressed mouse button moves.
@@ -185,6 +236,7 @@ enum Hold {
 
 pub struct Files {
     store: Store,
+    keeper: Arc<Keeper>,
     focus: FocusHandle,
     window: isize,
     tx: async_channel::Sender<Word>,
@@ -203,13 +255,17 @@ pub struct Files {
     note: Option<Note>,
     note_goes: Task<()>,
     saving: Task<()>,
-    undo: Vec<Job>,
+    undo: Vec<Undo>,
+    undos: u64,
     cut: Option<(HashSet<PathBuf>, u32)>,
     /// Letters typed to jump to a name.
     jump: (String, Instant),
     hold: Option<Hold>,
     /// The mouse went down on a name, which is not the beginning of a frame.
     on_name: bool,
+    /// Pressed with Ctrl although it was selected already. Only a click takes it out, because
+    /// it may be dragged away with the others.
+    off: Option<u32>,
     dragged: Arc<Vec<PathBuf>>,
     /// How many items stand side by side.
     columns: usize,
@@ -309,6 +365,7 @@ impl Files {
         window.focus(&focus, cx);
         let gallery = Gallery::new(window.scale_factor(), tx.clone());
         let mut me = Self {
+            keeper: Arc::new(Keeper::new(&store)),
             store,
             focus,
             window: sheet::hwnd(window).map_or(0, |h| h.0 as isize),
@@ -328,17 +385,19 @@ impl Files {
             note_goes: Task::ready(()),
             saving: Task::ready(()),
             undo: vec![],
+            undos: 0,
             cut: None,
             jump: (String::new(), Instant::now()),
             hold: None,
             on_name: false,
+            off: None,
             dragged: Arc::default(),
             columns: 1,
             cell_width: 100.,
             first: true,
         };
         let home = || std::env::var_os("USERPROFILE").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from);
-        cx.on_release(|this, _| if !super::demo() { this.store.save() }).detach();
+        cx.on_release(|this, _| if !super::demo() { _ = this.keeper.save(&this.store) }).detach();
         let start = if demo {
             (me.places, me.drives) = (demo::usual(), demo::drives());
             folder.and_then(|f| place(&f, &me.places[0].path)).unwrap_or_else(|| me.places[0].path.clone())
@@ -375,16 +434,20 @@ impl Files {
         if super::demo() {
             return;
         }
-        let (store, moment) = (self.store.clone(), cx.background_executor().timer(Duration::from_millis(400)));
+        let (store, keeper, tx) = (self.store.clone(), self.keeper.clone(), self.tx.clone());
+        let moment = cx.background_executor().timer(Duration::from_millis(400));
         // Dropped and begun again with each change.
         self.saving = cx.background_spawn(async move {
             moment.await;
-            store.save();
+            let all = keeper.save(&store);
+            if all != store.pinned {
+                _ = tx.send(Word::Pinned(store.pinned, all)).await;
+            }
         });
     }
 
     fn say(&mut self, text: String, bad: bool, cx: &mut Context<Self>) {
-        self.note = Some(Note { text: text.into(), bad, undo: false });
+        self.note = Some(Note { text: text.into(), bad, undo: None });
         self.note_goes(cx);
         cx.notify();
     }
@@ -496,7 +559,7 @@ impl Files {
         t.typed.clear();
         t.state = State::Reading;
         t.fresh = true;
-        t.wait = pick.map(|p| (vec![p], false));
+        t.wait = pick.map(|p| Wish { paths: vec![p], name: false, until: None });
         let (id, turn, path, how) = (t.id, t.turn, t.path.clone(), How { sort, hidden, typed: String::new() });
         if super::demo() {
             let news = match demo::read(&path) {
@@ -518,6 +581,7 @@ impl Files {
                     (t.folder, t.rows) = (Arc::new(Folder::new(t.path.clone())), Rows::default());
                     t.picked.clear();
                     (t.cursor, t.anchor) = (None, None);
+                    this.end_band(id);
                     cx.notify();
                 }
             });
@@ -538,7 +602,7 @@ impl Files {
                         if how != self.how(&self.tabs[at]) {
                             self.rearrange(at, cx);
                         }
-                        self.settle(window, cx);
+                        self.settle(at, window, cx);
                     }
                     // Somebody typed or dropped the path of a file.
                     News::Trouble(Trouble::File) if self.tabs[at].path.parent().is_some() => {
@@ -553,6 +617,8 @@ impl Files {
                         t.picked.clear();
                         (t.cursor, t.anchor, t.fresh) = (None, None, false);
                         t.state = State::Trouble(why);
+                        t.wait = None;
+                        self.end_band(id);
                     }
                 }
             }
@@ -564,14 +630,22 @@ impl Files {
                 t.sorted = None;
                 if let Some(f) = &mut t.find {
                     f.going = !end;
+                    if end {
+                        let late = std::mem::take(&mut f.late);
+                        self.mend(at, late);
+                    }
                 }
+            }
+            Word::Mended(id, turn, folder, rows) => {
+                let Some(at) = self.tabs.iter().position(|t| t.id == id && t.turn == turn) else { return };
+                self.shows(at, folder, rows, cx);
             }
             Word::Rows(id, folder, how, rows) => {
                 let Some(at) = self.tabs.iter().position(|t| t.id == id && Arc::ptr_eq(&t.folder, &folder)) else { return };
                 if how == self.how(&self.tabs[at]) {
-                    self.tabs[at].rows = rows;
+                    self.tabs[at].show(rows);
                     self.tabs[at].sorted = Some(how.sort);
-                    self.settle(window, cx);
+                    self.settle(at, window, cx);
                 }
             }
             Word::Places(p) => self.places = p,
@@ -590,11 +664,14 @@ impl Files {
             Word::Paste(id, files, number, to) => {
                 if self.tabs.iter().any(|t| t.id == id) {
                     let whole = Modifiers { control: !files.cut, shift: files.cut, ..Default::default() };
-                    match acts::dropped(&files.paths, &to, whole) {
+                    let begun = match acts::dropped(&files.paths, &to, whole, false) {
                         Some(job) => self.work(job, cx),
-                        None => self.say("It is there already".into(), false, cx),
-                    }
-                    if files.cut {
+                        None => {
+                            self.say("It is there already".into(), false, cx);
+                            false
+                        }
+                    };
+                    if files.cut && begun {
                         // Nobody else may move them a second time.
                         self.cut = None;
                         thread("clipboard", move || {
@@ -606,6 +683,14 @@ impl Files {
                 }
             }
             Word::Look(turn, part) => self.look_part(turn, part, cx),
+            Word::Pinned(mine, all) => {
+                // Unless it was changed again, which is written in a moment.
+                if self.store.pinned == mine {
+                    self.keeper.pinned(&all);
+                    self.store.pinned = all;
+                }
+            }
+            Word::Trouble(why) => self.say(why, true, cx),
         }
     }
 
@@ -617,9 +702,15 @@ impl Files {
             (t.cursor, t.anchor) = (None, None);
             t.scroll.0.borrow_mut().deferred_scroll_to_item = None;
             t.scroll.0.borrow().base_handle.set_offset(point(px(0.), t.top.unwrap_or_default()));
+            let id = t.id;
+            self.end_band(id);
         } else {
             let old = t.folder.clone();
             t.picked = t.picked.moved(&old, &folder);
+            if let Some(Hold::Band { before, .. }) = self.hold.as_mut().filter(|_| at == self.now) {
+                *before = before.moved(&old, &folder);
+            }
+            self.off = None;
             let same = |i: Option<u32>| {
                 let key = old.key(i.filter(|i| (*i as usize) < old.items.len())? as usize);
                 (0..folder.items.len()).find(|n| folder.key(*n) == key).map(|n| n as u32)
@@ -628,51 +719,82 @@ impl Files {
             let near = || Some(*rows.shown.get(t.row_of(t.cursor?)?.min(rows.shown.len().checked_sub(1)?))?);
             (t.cursor, t.anchor) = (same(t.cursor).or_else(near), same(t.anchor));
             if let Some(r) = self.rename.as_mut().filter(|r| r.tab == t.id) {
-                match folder.find(r.path.file_name().unwrap_or_default()) {
+                match (0..folder.items.len()).find(|i| folder.path(*i) == r.path) {
                     Some(i) => r.item = i as u32,
                     None => self.rename = None,
                 }
             }
         }
-        (t.folder, t.rows) = (folder, rows);
+        let t = &mut self.tabs[at];
+        t.folder = folder;
+        t.show(rows);
         cx.notify();
     }
 
-    /// Selects what the tab waits for, if it is there by now.
-    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.now;
-        let t = &mut self.tabs[now];
+    /// The frame around items ends when they are others now.
+    fn end_band(&mut self, tab: u64) {
+        if self.tab().id == tab && matches!(self.hold, Some(Hold::Band { .. })) {
+            self.hold = None;
+        }
+    }
+
+    /// Brings the finds of a search up to date, on another thread.
+    fn mend(&mut self, at: usize, moved: Vec<(PathBuf, PathBuf)>) {
+        let sort = self.store.sort;
+        let t = &mut self.tabs[at];
+        let Some(f) = t.find.as_mut().filter(|f| f.deep.is_some() && !moved.is_empty()) else { return };
+        if f.going {
+            return f.late.extend(moved);
+        }
+        let (id, turn, folder, typed, tx) = (t.id, t.turn, t.folder.clone(), f.typed.clone(), self.tx.clone());
+        rayon::spawn(move || {
+            let new = folder::mend(&folder, &typed, &moved);
+            let rows = folder::arrange(&new, &How { sort, hidden: true, typed: String::new() });
+            _ = tx.send_blocking(Word::Mended(id, turn, Arc::new(new), rows));
+        });
+    }
+
+    /// Selects what a tab waits for, if it is there by now.
+    fn settle(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let front = at == self.now;
+        let t = &mut self.tabs[at];
+        let ready = t.state == State::Ready;
         // The place to be may only exist once everything is there.
         if let Some(top) = t.top {
             t.scroll.0.borrow().base_handle.set_offset(point(px(0.), top));
-            if t.state == State::Ready {
+            if ready {
                 t.top = None;
             }
         }
-        let Some((wait, name)) = &t.wait else { return };
         if t.fresh {
             return;
         }
-        let names: HashSet<&std::ffi::OsStr> = wait.iter().filter(|p| p.parent() == Some(&t.folder.path)).filter_map(|p| p.file_name()).collect();
+        let Some(wish) = &t.wait else { return };
+        let here = fold(&t.folder.path);
+        let names: HashSet<&std::ffi::OsStr> = wish.paths.iter().filter(|p| p.parent().is_some_and(|p| fold(p) == here)).filter_map(|p| p.file_name()).collect();
         let found: Vec<u32> = if names.len() == 1 {
             names.iter().filter_map(|n| t.folder.find(n)).map(|i| i as u32).collect()
         } else {
             (0..t.folder.items.len()).filter(|i| t.folder.path(*i).file_name().is_some_and(|n| names.contains(n))).map(|i| i as u32).collect()
         };
-        if names.is_empty() || found.len() < names.len() && t.state != State::Ready {
+        let all = found.len() == names.len();
+        if !all && !(ready && wish.until.is_none_or(|u| Instant::now() > u)) {
             return;
         }
+        // It is over now, whatever was found, so that it never replaces a later selection.
+        let name = wish.name;
+        t.wait = None;
+        let shown: HashSet<u32> = t.rows.shown.iter().copied().collect();
+        let found: Vec<u32> = found.into_iter().filter(|i| shown.contains(i)).collect();
         let Some(first) = found.first().copied() else { return };
-        let name = *name;
-        if found.len() == names.len() {
-            t.wait = None;
-        }
         t.pick_one(first);
         found.iter().for_each(|i| t.picked.set(&t.folder, *i, true));
-        if t.top.is_none() {
-            self.reveal(first);
+        if t.top.is_none()
+            && let Some(row) = t.row_of(first)
+        {
+            self.reveal_in(at, row, ScrollStrategy::Nearest);
         }
-        if name {
+        if name && front {
             self.rename(first, window, cx);
         }
     }
@@ -707,8 +829,12 @@ impl Files {
     }
 
     fn reveal_row(&self, row: usize, how: ScrollStrategy) {
+        self.reveal_in(self.now, row, how);
+    }
+
+    fn reveal_in(&self, tab: usize, row: usize, how: ScrollStrategy) {
         let columns = if self.store.grid { self.columns.max(1) } else { 1 };
-        self.tab().scroll.scroll_to_item(row / columns, how);
+        self.tabs[tab].scroll.scroll_to_item(row / columns, how);
     }
 
     fn type_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -829,7 +955,7 @@ impl Files {
             }
             InputEvent::Escape => this.shut_find(window, cx),
         });
-        self.tab_mut().find = Some(Find { input, deep: None, going: false, _heard: heard });
+        self.tab_mut().find = Some(Find { input, deep: None, going: false, typed: String::new(), late: vec![], _heard: heard });
         cx.notify();
     }
 
@@ -846,7 +972,7 @@ impl Files {
         }
         let t = self.tab_mut();
         t.find = None;
-        t.wait = keep.map(|k| (vec![k], false));
+        t.wait = keep.map(|k| Wish { paths: vec![k], name: false, until: None });
         if !std::mem::take(&mut t.typed).is_empty() {
             self.rearrange(now, cx);
         }
@@ -869,13 +995,17 @@ impl Files {
         f.going = true;
         t.turn += 1;
         t.reader = None;
+        f.typed = typed.clone();
+        f.late.clear();
         t.typed.clear();
+        t.wait = None;
         t.state = State::Part;
         t.top = None;
         (t.folder, t.rows, t.sorted) = (Arc::new(Folder::new(t.path.clone())), Rows::default(), None);
         t.picked.clear();
         (t.cursor, t.anchor) = (None, None);
         let (id, turn, root) = (t.id, t.turn, t.path.clone());
+        self.end_band(id);
         thread("search", move || {
             let begun = Instant::now();
             let tell = |found: Arc<Folder>, end: bool| {
@@ -910,7 +1040,7 @@ impl Files {
         } else if self.tab().find.is_some() {
             self.shut_find(window, cx);
         } else {
-            self.tab_mut().picked.clear();
+            self.tab_mut().pick_none();
         }
         cx.notify();
     }
@@ -989,6 +1119,7 @@ impl Files {
             t.pick_to(next, false);
         } else if m.control {
             t.cursor = Some(item);
+            t.wait = None;
         } else {
             t.pick_one(item);
         }

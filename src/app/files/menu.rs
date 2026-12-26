@@ -62,8 +62,8 @@ impl Files {
         all.push(Line::Rule);
         all.push(row("cut", "Cut", "Ctrl+X", Act::Cut));
         all.push(row("copy", "Copy", "Ctrl+C", Act::Copy));
-        if dir {
-            all.push(Line::Row("paste", "Paste here".into(), "Ctrl+V", Act::Paste, paste::any() && !demo()));
+        if let (true, Some((path, _))) = (dir, &first) {
+            all.push(Line::Row("paste", "Paste into this folder".into(), "", Act::PasteInto(path.clone()), paste::any() && !demo()));
         }
         all.push(row("link", if one { "Copy the path" } else { "Copy the paths" }, "Ctrl+Shift+C", Act::CopyPath));
         all.push(Line::Rule);

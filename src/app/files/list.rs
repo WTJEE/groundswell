@@ -47,20 +47,24 @@ fn lit(s: StyleRefinement) -> StyleRefinement {
 impl Files {
     /// Lets files be dropped here, and shows it.
     pub fn target<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
-        self.takes(el, to, cx).drag_over::<Drag>(|s, _, _, _| lit(s)).drag_over::<ExternalPaths>(|s, _, _, _| lit(s))
+        self.takes_others(self.takes_own(el, to.clone(), cx), to, cx).drag_over::<Drag>(|s, _, _, _| lit(s)).drag_over::<ExternalPaths>(|s, _, _, _| lit(s))
     }
 
-    /// Lets files be dropped here, from this window and from other programs.
-    fn takes<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
-        let (own, other) = (to.clone(), to);
+    /// Lets files of this window be dropped here.
+    fn takes_own<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
         el.on_drop(cx.listener(move |this, _: &Drag, window, cx| {
-                let paths = std::mem::take(&mut this.dragged);
-                this.drop_into(&paths, &own, window.modifiers(), cx);
-            }))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                let paths: Vec<PathBuf> = paths.paths().to_vec();
-                this.drop_into(&paths, &other, window.modifiers(), cx);
-            }))
+            let paths = std::mem::take(&mut this.dragged);
+            this.drop_into(&paths, &to, window.modifiers(), false, cx);
+        }))
+    }
+
+    /// Lets files of other programs be dropped here.
+    fn takes_others<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
+        el.on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+            // The window hears of no keys while another program drags.
+            let (control, shift) = drag::keys();
+            this.drop_into(paths.paths(), &to, Modifiers { control, shift, ..Default::default() }, true, cx);
+        }))
     }
 
     /// Lets the selection be dragged away by this element.
@@ -68,7 +72,7 @@ impl Files {
         let me = cx.entity();
         el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.on_name = true)).on_drag(Drag, move |_, at, _, cx| {
             let label = me.update(cx, |this, _| {
-                this.hold = None;
+                (this.hold, this.off) = (None, None);
                 this.dragged = Arc::new(this.tab().paths());
                 match &this.dragged[..] {
                     [one] => plain(one),
@@ -86,6 +90,9 @@ impl Files {
             return;
         }
         cx.stop_active_drag(window);
+        if let Some(why) = crate::sys::act::refused(&*self.dragged) {
+            return self.say(why, true, cx);
+        }
         let (paths, from, view) = (std::mem::take(&mut self.dragged).to_vec(), self.window, window.window_handle());
         cx.spawn(async move |_, cx| {
             // From here on Windows keeps the mouse for itself. For GPUI the button comes up now,
@@ -154,7 +161,7 @@ impl Files {
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 if !std::mem::take(&mut this.on_name) {
-                    this.tab_mut().picked.clear();
+                    this.tab_mut().pick_none();
                     this.menu = Some(menu::Open::new(e.position, this.ground_menu()));
                 }
                 cx.notify();
@@ -170,8 +177,10 @@ impl Files {
             .child(body)
             .children(self.bar(cx))
             .children(self.band());
+        // Between finds there is no folder to drop them into.
+        let area = if self.tab().deep() { area } else { self.takes_own(area, here.clone(), cx) };
         let narrow = !self.store.grid && !empty;
-        div().size_full().flex().flex_col().children(narrow.then(|| self.heads(wide, cx))).child(self.takes(area, here, cx).drag_over::<ExternalPaths>(|s, _, _, _| s.bg(blue().opacity(0.07))))
+        div().size_full().flex().flex_col().children(narrow.then(|| self.heads(wide, cx))).child(self.takes_others(area, here, cx).drag_over::<ExternalPaths>(|s, _, _, _| s.bg(blue().opacity(0.07))))
     }
 
     /// The columns there is room for: date, kind and size.
@@ -207,8 +216,9 @@ impl Files {
         div()
             .flex_none()
             .h(px(28.))
-            .mx(px(EDGE))
-            .mr(px(EDGE + BAR))
+            // As wide as the rows, whatever the frame of the window takes.
+            .ml(px(EDGE))
+            .w(px(wide))
             .px(px(9.))
             .flex()
             .items_center()
@@ -251,6 +261,12 @@ impl Files {
             }))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 let m = e.modifiers();
+                if let Some(i) = this.off.take() {
+                    let t = this.tab_mut();
+                    let f = t.folder.clone();
+                    t.picked.set(&f, i, false);
+                    return cx.notify();
+                }
                 if m.control || m.shift {
                     return;
                 }
@@ -270,15 +286,16 @@ impl Files {
     fn pressed(&mut self, row: usize, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         let on_name = self.on_name;
+        self.off = None;
         let t = self.tab_mut();
         let Some(i) = t.rows.shown.get(row).copied() else { return };
         if e.modifiers.shift {
             t.pick_to(row, e.modifiers.control);
         } else if e.modifiers.control {
-            let on = !t.picked.has(i);
-            let f = t.folder.clone();
-            t.picked.set(&f, i, on);
-            (t.cursor, t.anchor) = (Some(i), Some(i));
+            let (f, off) = (t.folder.clone(), t.picked.has(i).then_some(i));
+            t.picked.set(&f, i, true);
+            (t.cursor, t.anchor, t.wait) = (Some(i), Some(i), None);
+            self.off = off;
         } else if !t.picked.has(i) || !on_name {
             t.pick_one(i);
         }
@@ -302,7 +319,7 @@ impl Files {
         let on_item = self.row_at(at).is_some();
         let t = self.tab_mut();
         if !on_item && !e.modifiers.control && !e.modifiers.shift {
-            t.picked.clear();
+            t.pick_none();
         }
         let before = if e.modifiers.control { t.picked.clone() } else { Picked::default() };
         self.hold = Some(Hold::Band { from: at, to: at, before });
@@ -339,6 +356,8 @@ impl Files {
                 if (from.x - to.x).abs() + (from.y - to.y).abs() < px(5.) {
                     return;
                 }
+                self.off = None;
+                t.wait = None;
                 let lines = span(from.y, to.y, line, n.div_ceil(if grid { columns } else { 1 }));
                 let across = if grid { span(from.x - px(EDGE), to.x - px(EDGE), cell, columns) } else { 0..1 };
                 t.picked = before.clone();

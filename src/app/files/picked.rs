@@ -51,6 +51,15 @@ impl Picked {
         })
     }
 
+    /// Only those of these items.
+    pub fn among(&self, f: &Folder, items: &[u32]) -> Self {
+        let mut out = Self::default();
+        if self.n > 0 {
+            items.iter().filter(|i| self.has(**i)).for_each(|i| out.set(f, *i, true));
+        }
+        out
+    }
+
     /// The same names in the folder as it is now.
     pub fn moved(&self, old: &Folder, new: &Folder) -> Self {
         let mut out = Self::default();
@@ -82,6 +91,8 @@ mod tests {
         assert_eq!((p.len(), p.bytes, p.iter().collect::<Vec<_>>()), (4, 40, vec![0, 63, 64, 199]));
         p.set(&f, 63, false);
         assert!(!p.has(63) && p.has(64) && !p.has(9999));
+        let seen = p.among(&f, &[199, 3, 0]);
+        assert_eq!((seen.len(), seen.bytes, seen.has(64)), (2, 20, false));
         let moved = p.moved(&f, &folder(&["new", "64", "199"]));
         assert_eq!(moved.iter().collect::<Vec<_>>(), [1, 2]);
     }

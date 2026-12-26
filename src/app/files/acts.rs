@@ -2,13 +2,14 @@
 
 use super::kinds::{self, items};
 use super::store::{PICTURE, TEXT};
-use super::{Ask, Files, Note, Tab, Word, plain};
+use super::{Ask, Files, Note, Tab, Undo, Wish, Word, plain};
 use crate::app::{away, demo};
-use crate::sys::act::{self, Done, Job};
-use crate::sys::folder::{By, DIR};
+use crate::sys::act::{self, Before, Done, Job};
+use crate::sys::folder::{By, DIR, fold};
 use crate::sys::{ask, paste, thread};
 use crate::ui::*;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -19,12 +20,15 @@ pub enum Act {
     Copy,
     Cut,
     Paste,
+    PasteInto(PathBuf),
     CopyPath,
     Rename,
     Delete,
     Erase,
     NewFolder,
     Undo,
+    /// The one with this number.
+    UndoThis(u64),
     SelectAll,
     Pin(PathBuf),
     Unpin(PathBuf),
@@ -48,6 +52,14 @@ pub enum Act {
     /// Larger or smaller.
     Text(i32),
     Picture(i32),
+}
+
+impl Act {
+    /// Whether it does something to the files that are selected.
+    fn on_files(&self) -> bool {
+        use Act::*;
+        matches!(self, Open | OpenTab | OpenWith | Copy | Cut | CopyPath | Rename | Delete | Erase | Terminal | Properties | More)
+    }
 }
 
 /// What a key does, wherever the window has the keyboard. `typing` is true while a text field
@@ -119,36 +131,57 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 }
 
 /// What dropping these into a folder does: like the Explorer it moves on the same drive and
-/// copies to another one, unless Ctrl or Shift says otherwise.
-pub fn dropped(paths: &[PathBuf], to: &Path, m: Modifiers) -> Option<Job> {
+/// copies to another one, unless Ctrl or Shift says otherwise. What comes from another program
+/// is copied, too, because that is what the pointer says there.
+pub fn dropped(paths: &[PathBuf], to: &Path, m: Modifiers, other: bool) -> Option<Job> {
     let first = paths.first()?;
     // Nothing fits into itself.
-    if paths.iter().any(|p| to.starts_with(p)) {
+    if paths.iter().any(|p| Path::new(&fold(to)).starts_with(fold(p))) {
         return None;
     }
-    let copy = m.control || !m.shift && !same_drive(first, to);
-    if !copy && paths.iter().all(|p| p.parent() == Some(to)) {
+    let copy = m.control || !m.shift && (other || !same_drive(first, to));
+    if !m.control && paths.iter().all(|p| p.parent().is_some_and(|p| fold(p) == fold(to))) {
         return None;
     }
     Some(if copy { Job::Copy(paths.to_vec(), to.into()) } else { Job::Move(paths.to_vec(), to.into()) })
 }
 
-/// What takes back what was done.
+/// What takes back what was done, but nothing that was there before.
 fn back(job: &Job, done: &Done) -> Option<Job> {
-    let made = || done.changes.iter().map(|c| c.to.clone()).collect::<Vec<_>>();
+    let brought = done.brought();
     let undo = match job {
-        Job::Copy(..) | Job::NewFolder(_) => Job::Recycle(made()),
-        Job::Move(..) | Job::MoveEach(_) | Job::Rename(..) => Job::MoveEach(done.changes.iter().map(|c| (c.to.clone(), c.from.clone())).collect()),
-        Job::Recycle(_) => Job::Restore(done.changes.iter().filter(|c| c.bin).map(|c| c.to.clone()).collect()),
-        Job::Restore(_) | Job::Erase(_) => return None,
+        Job::Copy(..) | Job::NewFolder(_) => Job::Recycle(brought.iter().map(|c| c.to.clone()).collect()),
+        Job::Move(..) | Job::Rename(..) => Job::PutBack(brought.iter().map(|c| (c.to.clone(), c.from.clone())).collect()),
+        Job::Recycle(_) => Job::PutBack(brought.iter().filter(|c| c.bin).map(|c| (c.to.clone(), c.from.clone())).collect()),
+        Job::PutBack(_) | Job::Erase(_) => return None,
     };
     let something = match &undo {
         Job::Recycle(l) => !l.is_empty(),
-        Job::MoveEach(l) => !l.is_empty(),
-        Job::Restore(l) => !l.is_empty(),
+        Job::PutBack(l) => !l.is_empty(),
         _ => false,
     };
     something.then_some(undo)
+}
+
+/// What to say about it.
+fn told(job: &Job, done: &Done, undoing: Option<usize>) -> Option<String> {
+    let n = done.count(|_| true);
+    if n == 0 {
+        return undoing.map(|_| "Nothing was taken back".into());
+    }
+    Some(match job {
+        _ if undoing == Some(0) => "Taken back".into(),
+        _ if undoing.is_some() => format!("Taken back, except {} that replaced others", items(undoing?)),
+        Job::Copy(..) => format!("Copied {}", items(n)),
+        Job::Move(..) => format!("Moved {}", items(n)),
+        Job::Recycle(_) => match (done.count(|c| c.bin), done.count(|c| !c.bin)) {
+            (bin, 0) => format!("{} in the Recycle Bin", items(bin)),
+            (0, gone) => format!("Deleted {}", items(gone)),
+            (bin, gone) => format!("{} in the Recycle Bin, {} deleted for good", items(bin), kinds::count(gone)),
+        },
+        Job::Erase(_) => format!("Deleted {}", items(n)),
+        _ => return None,
+    })
 }
 
 impl Files {
@@ -162,8 +195,35 @@ impl Files {
         (t.picked.len() == 1).then(|| t.picked.iter().next().map(|i| t.folder.path(i as usize))).flatten()
     }
 
+    /// While the preview is open, everything is about the file in it and no other. Says
+    /// whether to go on.
+    fn mind_look(&mut self, act: &Act, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.look.as_ref().filter(|_| act.on_files()).map(|l| l.path.clone()) else { return true };
+        let t = self.tab_mut();
+        let there = t.at(&path).filter(|i| t.row_of(*i).is_some());
+        if let Some(i) = there {
+            t.pick_one(i);
+        }
+        if there.is_none() || !matches!(act, Act::Copy | Act::Cut | Act::CopyPath) {
+            self.shut_look(cx);
+        }
+        if there.is_none() {
+            self.say(format!("“{}” is no longer here", plain(&path)), true, cx);
+        }
+        there.is_some()
+    }
+
     pub fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if !self.mind_look(&act, cx) {
+            return;
+        }
+        // These hand the names to other programs, which would take another file.
+        if matches!(act, Act::Copy | Act::Cut | Act::OpenWith | Act::Terminal | Act::Properties | Act::More)
+            && let Some(why) = act::refused(&self.tab().paths())
+        {
+            return self.say(why, true, cx);
+        }
         let paths = || self.tab().paths();
         match act {
             Act::Open => self.open(false, window, cx),
@@ -182,14 +242,8 @@ impl Files {
                     _ = tx.send_blocking(Word::Copied(cut, if done { word } else { "Another program holds the clipboard".into() }, !done));
                 });
             }
-            Act::Paste => {
-                let (tx, to, id) = (self.tx.clone(), self.here(), self.tab().id);
-                thread("paste", move || {
-                    if let Some(files) = paste::get() {
-                        _ = tx.send_blocking(Word::Paste(id, files, paste::number(), to));
-                    }
-                });
-            }
+            Act::Paste => self.paste(self.here()),
+            Act::PasteInto(to) => self.paste(to),
             Act::CopyPath => {
                 let mut paths = paths();
                 if paths.is_empty() {
@@ -209,7 +263,7 @@ impl Files {
             Act::Delete => {
                 let paths = paths();
                 if !paths.is_empty() {
-                    self.work(Job::Recycle(paths), cx);
+                    _ = self.work(Job::Recycle(paths), cx);
                 }
             }
             Act::Erase => {
@@ -219,14 +273,20 @@ impl Files {
                     window.focus(&self.focus, cx);
                 }
             }
-            Act::NewFolder => self.work(Job::NewFolder(self.here()), cx),
-            Act::Undo => match self.undo.pop() {
-                Some(job) => self.run(job, true, cx),
-                None => self.say("There is nothing to take back".into(), false, cx),
-            },
+            Act::NewFolder => _ = self.work(Job::NewFolder(self.here()), cx),
+            Act::Undo => {
+                let last = self.undo.pop();
+                self.take_back(last, cx);
+            }
+            Act::UndoThis(id) => {
+                let at = self.undo.iter().position(|u| u.id == id);
+                let this = at.map(|i| self.undo.remove(i));
+                self.take_back(this, cx);
+            }
             Act::SelectAll => {
                 let t = self.tab_mut();
                 let folder = t.folder.clone();
+                t.wait = None;
                 t.rows.shown.clone().iter().for_each(|i| t.picked.set(&folder, *i, true));
             }
             Act::Pin(path) => {
@@ -242,11 +302,11 @@ impl Files {
             Act::Terminal => {
                 let one = self.one().filter(|_| self.tab().picked.iter().next().is_some_and(|i| self.tab().folder.items[i as usize].is(DIR)));
                 let to = one.unwrap_or_else(|| self.here());
-                self.outside("Terminal", cx, move |_| ask::terminal(to));
+                self.outside("Terminal", cx, move |_, _| ask::terminal(to));
             }
             Act::OpenWith => {
                 if let Some(p) = self.one() {
-                    self.outside("Open with", cx, move |h| ask::open_with(h, p));
+                    self.outside("Open with", cx, move |h, say| ask::open_with(h, p, say));
                 }
             }
             Act::Properties => {
@@ -254,14 +314,14 @@ impl Files {
                 if paths.is_empty() {
                     paths.push(self.here());
                 }
-                self.outside("Properties", cx, move |h| ask::properties(h, paths));
+                self.outside("Properties", cx, move |h, say| ask::properties(h, paths, say));
             }
             Act::More => {
                 let (mut paths, folder) = (paths(), self.here());
                 if paths.is_empty() {
                     paths.push(folder.clone());
                 }
-                self.outside("The menu of Windows", cx, move |h| ask::menu(h, paths, folder));
+                self.outside("The menu of Windows", cx, move |h, say| ask::menu(h, paths, folder, say));
             }
             Act::Back => self.travel(false, window, cx),
             Act::Forward => self.travel(true, window, cx),
@@ -326,11 +386,32 @@ impl Files {
     }
 
     /// Something that opens a window of another program. Tests only say so.
-    fn outside(&mut self, what: &str, cx: &mut Context<Self>, f: impl FnOnce(isize)) {
+    fn outside(&mut self, what: &str, cx: &mut Context<Self>, f: impl FnOnce(isize, ask::Say)) {
         if away() || demo() {
             return self.say(format!("{what} would open now"), false, cx);
         }
-        f(self.window);
+        let tx = self.tx.clone();
+        f(self.window, Box::new(move |why| _ = tx.send_blocking(Word::Trouble(why))));
+    }
+
+    fn paste(&mut self, to: PathBuf) {
+        if demo() {
+            return;
+        }
+        let (tx, id) = (self.tx.clone(), self.tab().id);
+        thread("paste", move || {
+            if let Some(files) = paste::get() {
+                _ = tx.send_blocking(Word::Paste(id, files, paste::number(), to));
+            }
+        });
+    }
+
+    fn take_back(&mut self, undo: Option<Undo>, cx: &mut Context<Self>) {
+        match undo {
+            Some(Undo { job: Some(job), replaced, .. }) => _ = self.run(job, Some(replaced), cx),
+            Some(_) => self.say("That replaced something, so it cannot be taken back".into(), true, cx),
+            None => self.say("There is nothing to take back".into(), false, cx),
+        }
     }
 
     /// Opens what is selected: folders in here or in tabs, files with their programs.
@@ -346,64 +427,72 @@ impl Files {
         folders.into_iter().for_each(|f| self.new_tab(f, false, window, cx));
         for f in files {
             let name = plain(&f);
-            self.outside(&name, cx, move |_| ask::open(f));
+            self.outside(&name, cx, move |_, say| ask::open(f, say));
         }
     }
 
-    /// Does something to files that can be taken back later.
-    pub fn work(&mut self, job: Job, cx: &mut Context<Self>) {
-        self.run(job, false, cx);
+    /// Does something to files that can be taken back later. Says whether it began.
+    pub fn work(&mut self, job: Job, cx: &mut Context<Self>) -> bool {
+        self.run(job, None, cx)
     }
 
-    pub fn run(&mut self, job: Job, undoing: bool, cx: &mut Context<Self>) {
+    /// With `undoing` it takes something back, except for this many files that were replaced.
+    fn run(&mut self, job: Job, undoing: Option<usize>, cx: &mut Context<Self>) -> bool {
         if demo() {
-            return self.say("Nothing here is real, so nothing changes".into(), false, cx);
+            self.say("Nothing here is real, so nothing changes".into(), false, cx);
+            return false;
         }
         let (tx, id) = (self.tx.clone(), self.tab().id);
         let what = job.clone();
-        act::start(job, self.window, away(), move |done| _ = tx.send_blocking(Word::Done(id, what, done, undoing)));
+        act::start(job, away(), move |done| _ = tx.send_blocking(Word::Done(id, what, done, undoing)));
+        true
     }
 
-    pub fn done(&mut self, id: u64, job: Job, done: Done, undoing: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn done(&mut self, id: u64, job: Job, done: Done, undoing: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         crate::sys::places::refresh();
-        let n = done.changes.len();
-        let undo = if undoing { None } else { back(&job, &done) };
-        let can_undo = undo.is_some();
-        self.undo.extend(undo);
-        if self.undo.len() > 50 {
-            self.undo.remove(0);
+        let mut can_undo = None;
+        if undoing.is_none() && !done.changes.is_empty() && !matches!(job, Job::Erase(_)) {
+            let undo = back(&job, &done);
+            self.undos += 1;
+            can_undo = undo.is_some().then_some(self.undos);
+            self.undo.push(Undo { id: self.undos, job: undo, replaced: done.changes.iter().filter(|c| c.before == Before::File).count() });
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
         }
-        let made: Vec<PathBuf> = done.changes.iter().filter(|c| !c.bin).map(|c| c.to.clone()).collect();
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-            t.wait = (!made.is_empty()).then(|| (made.clone(), matches!(job, Job::NewFolder(_)) && !undoing));
+        let moved: Vec<(PathBuf, PathBuf)> = match job {
+            Job::Copy(..) | Job::NewFolder(_) => done.changes.iter().map(|c| (PathBuf::new(), c.to.clone())).collect(),
+            _ => done.changes.iter().map(|c| (c.from.clone(), if c.bin { PathBuf::new() } else { c.to.clone() })).collect(),
+        };
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && !t.deep()) {
+            let here = fold(&t.path);
+            let made: Vec<PathBuf> = done.changes.iter().filter(|c| !c.bin && c.to.parent().is_some_and(|p| fold(p) == here)).map(|c| c.to.clone()).collect();
+            t.wait = (!made.is_empty()).then(|| Wish { paths: made, name: matches!(job, Job::NewFolder(_)) && undoing.is_none(), until: Some(Instant::now() + Duration::from_secs(2)) });
         }
-        for t in &self.tabs {
-            if let Some(r) = &t.reader {
+        for at in 0..self.tabs.len() {
+            if let Some(r) = &self.tabs[at].reader {
                 r.look_again();
             }
+            self.mend(at, moved.clone());
         }
+        let text = told(&job, &done, undoing);
         if let Some(why) = done.trouble {
             self.say(why, true, cx);
-        } else {
-            let what = match &job {
-                _ if undoing => Some("Taken back".to_string()),
-                Job::Copy(..) => Some(format!("Copied {}", items(n))),
-                Job::Move(..) => Some(format!("Moved {}", items(n))),
-                Job::Recycle(_) => Some(format!("{} in the Recycle Bin", items(n))),
-                Job::Erase(p) => Some(format!("Deleted {}", items(p.len()))),
-                _ => None,
-            };
-            if let Some(text) = what.filter(|_| n > 0 || matches!(job, Job::Erase(_)) || undoing) {
-                self.note = Some(Note { text: text.into(), bad: false, undo: can_undo });
-                self.note_goes(cx);
-            }
+        } else if let Some(text) = text {
+            self.note = Some(Note { text: text.into(), bad: false, undo: can_undo });
+            self.note_goes(cx);
+        } else if self.note.as_ref().is_some_and(|n| n.undo.is_some()) {
+            // It is about what was done before.
+            self.note = None;
         }
-        self.settle(window, cx);
+        if let Some(at) = self.tabs.iter().position(|t| t.id == id) {
+            self.settle(at, window, cx);
+        }
     }
 
-    pub fn drop_into(&mut self, paths: &[PathBuf], to: &Path, m: Modifiers, cx: &mut Context<Self>) {
-        if let Some(job) = dropped(paths, to, m) {
-            self.work(job, cx);
+    pub fn drop_into(&mut self, paths: &[PathBuf], to: &Path, m: Modifiers, other: bool, cx: &mut Context<Self>) {
+        if let Some(job) = dropped(paths, to, m, other) {
+            _ = self.work(job, cx);
         }
     }
 }
@@ -411,16 +500,13 @@ impl Files {
 impl Tab {
     /// The full paths of what is selected, in the order they are shown.
     pub fn paths(&self) -> Vec<PathBuf> {
-        if self.picked.len() == 1 {
-            return self.picked.iter().map(|i| self.folder.path(i as usize)).collect();
-        }
         self.rows.shown.iter().filter(|i| self.picked.has(**i)).map(|i| self.folder.path(*i as usize)).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Act, By, Done, Job, Modifiers, PathBuf, back, dropped, of_key};
+    use super::{Act, Before, By, Done, Job, Modifiers, PathBuf, back, dropped, of_key, told};
     use crate::sys::act::Change;
 
     fn m(s: &str) -> Modifiers {
@@ -445,25 +531,56 @@ mod tests {
     fn dropping_moves_or_copies() {
         let paths = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
         let (a, to) = (paths(&[r"C:\a\x", r"C:\a\y"]), PathBuf::from(r"c:\b"));
-        assert_eq!(dropped(&a, &to, m("")), Some(Job::Move(a.clone(), to.clone())));
-        assert_eq!(dropped(&a, &to, m("c")), Some(Job::Copy(a.clone(), to.clone())));
+        assert_eq!(dropped(&a, &to, m(""), false), Some(Job::Move(a.clone(), to.clone())));
+        assert_eq!(dropped(&a, &to, m("c"), false), Some(Job::Copy(a.clone(), to.clone())));
         let far = PathBuf::from(r"D:\b");
-        assert_eq!(dropped(&a, &far, m("")), Some(Job::Copy(a.clone(), far.clone())));
-        assert_eq!(dropped(&a, &far, m("s")), Some(Job::Move(a.clone(), far)));
+        assert_eq!(dropped(&a, &far, m(""), false), Some(Job::Copy(a.clone(), far.clone())));
+        assert_eq!(dropped(&a, &far, m("s"), false), Some(Job::Move(a.clone(), far)));
         // Back to where they are, or into themselves.
-        assert_eq!(dropped(&a, &PathBuf::from(r"C:\a"), m("")), None);
-        assert!(dropped(&a, &PathBuf::from(r"C:\a"), m("c")).is_some());
-        assert_eq!(dropped(&a, &PathBuf::from(r"C:\a\x\deep"), m("c")), None);
-        assert_eq!(dropped(&[], &to, m("")), None);
+        assert_eq!(dropped(&a, &PathBuf::from(r"C:\a"), m(""), false), None);
+        assert!(dropped(&a, &PathBuf::from(r"C:\a"), m("c"), false).is_some());
+        assert_eq!(dropped(&a, &PathBuf::from(r"C:\a\x\deep"), m("c"), false), None);
+        assert_eq!(dropped(&[], &to, m(""), false), None);
+    }
+
+    #[test]
+    fn other_programs_only_lend_their_files() {
+        let (a, to) = (vec![PathBuf::from(r"C:\shots\x.png")], PathBuf::from(r"C:\b"));
+        assert_eq!(dropped(&a, &to, m(""), true), Some(Job::Copy(a.clone(), to.clone())));
+        assert_eq!(dropped(&a, &to, m("s"), true), Some(Job::Move(a.clone(), to)));
+        let same = PathBuf::from(r"c:\Shots\");
+        assert_eq!((dropped(&a, &same, m(""), true), dropped(&a, &same, m("s"), true)), (None, None));
+        assert!(matches!(dropped(&a, &same, m("c"), true), Some(Job::Copy(..))));
+    }
+
+    fn change(from: &str, to: &str, before: Before) -> Change {
+        Change { from: from.into(), to: to.into(), bin: false, before }
     }
 
     #[test]
     fn taking_back() {
-        let change = |from: &str, to: &str| Change { from: from.into(), to: to.into(), bin: false };
-        let done = Done { changes: vec![change("a", "b")], trouble: None };
-        assert_eq!(back(&Job::Rename("a".into(), "b".into()), &done), Some(Job::MoveEach(vec![("b".into(), "a".into())])));
-        assert_eq!(back(&Job::Copy(vec!["a".into()], "x".into()), &done), Some(Job::Recycle(vec!["b".into()])));
-        assert_eq!(back(&Job::Erase(vec!["a".into()]), &done), None);
+        let done = |changes| Done { changes, trouble: None };
+        let one = done(vec![change("a", "b", Before::Nothing)]);
+        assert_eq!(back(&Job::Rename("a".into(), "b".into()), &one), Some(Job::PutBack(vec![("b".into(), "a".into())])));
+        assert_eq!(back(&Job::Copy(vec!["a".into()], "x".into()), &one), Some(Job::Recycle(vec!["b".into()])));
+        assert_eq!(back(&Job::Erase(vec!["a".into()]), &one), None);
         assert_eq!(back(&Job::Move(vec![], "x".into()), &Done::default()), None);
+        // Into a folder that was there, over a file, and with a new folder.
+        let into = done(vec![change("f", "x/f", Before::Folder), change("f/a", "x/f/a", Before::File), change("f/b", "x/f/b", Before::Nothing), change("f/n", "x/f/n", Before::Nothing), change("f/n/c", "x/f/n/c", Before::Nothing)]);
+        assert_eq!(back(&Job::Copy(vec!["f".into()], "x".into()), &into), Some(Job::Recycle(vec!["x/f/b".into(), "x/f/n".into()])));
+        assert_eq!(told(&Job::Copy(vec![], "x".into()), &into, None).as_deref(), Some("Copied 1 item"));
+        assert_eq!(back(&Job::Move(vec![], "x".into()), &done(vec![change("a", "x/a", Before::File)])), None);
+    }
+
+    #[test]
+    fn only_what_is_true() {
+        let said = |job: &Job, changes: Vec<Change>, undoing| told(job, &Done { changes, trouble: None }, undoing);
+        let (undo, bin) = (Job::PutBack(vec![]), Job::Recycle(vec![]));
+        assert_eq!(said(&undo, vec![], Some(0)).as_deref(), Some("Nothing was taken back"));
+        assert_eq!(said(&undo, vec![change("a", "b", Before::Nothing)], Some(1)).as_deref(), Some("Taken back, except 1 item that replaced others"));
+        let kept = Change { bin: true, ..change("a", "$R", Before::Nothing) };
+        assert_eq!(said(&bin, vec![kept.clone(), change("b", "", Before::Nothing)], None).as_deref(), Some("1 item in the Recycle Bin, 1 deleted for good"));
+        assert_eq!(said(&bin, vec![kept], None).as_deref(), Some("1 item in the Recycle Bin"));
+        assert_eq!(said(&Job::Erase(vec!["a".into()]), vec![], None), None);
     }
 }

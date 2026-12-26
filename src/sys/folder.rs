@@ -4,14 +4,15 @@
 use super::{thread, wide};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -156,6 +157,22 @@ impl Folder {
     }
 }
 
+/// Whether Windows takes this path for another one: it leaves out dots and spaces at the end
+/// of a name, although some programs make such names.
+pub fn odd(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::Normal(n) if matches!(n.as_encoded_bytes().last(), Some(b'.' | b' '))))
+}
+
+/// The path in the form Windows takes literally, if that makes a difference.
+pub fn real(p: &Path) -> PathBuf {
+    if odd(p) { literal(p).into() } else { p.into() }
+}
+
+/// For comparing paths, in which the size of letters means nothing.
+pub fn fold(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
 /// Why there is nothing to see.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trouble {
@@ -189,7 +206,7 @@ pub fn read(path: &Path, mut so_far: impl FnMut(&Folder) -> bool) -> Result<Fold
         .access_mode(FILE_LIST_DIRECTORY.0 | SYNCHRONIZE.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(path)?;
+        .open(real(path))?;
     let mut room = vec![0u64; ROOM / 8];
     // The first part is small, so that there is something to see at once.
     let mut take = 64 << 10;
@@ -253,7 +270,7 @@ fn flags(attributes: u32, tag: u32) -> u8 {
 
 fn slowly(path: &Path) -> Result<Folder, Trouble> {
     let mut all = Folder::new(path.into());
-    for f in std::fs::read_dir(path)?.flatten() {
+    for f in std::fs::read_dir(real(path))?.flatten() {
         let Ok(m) = f.metadata() else { continue };
         let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
         all.push(OsStr::new(""), &f.file_name(), flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
@@ -539,7 +556,7 @@ fn follow(path: &Path, stop: &Bell, again: &Bell, how: &Mutex<How>, tell: impl F
     // Watching begins before reading, so that no change gets lost between them.
     let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
     let watch = || if is_fixed(path) { unsafe { FindFirstChangeNotificationW(wide(&long(path)).ptr(), false, what) }.ok().map(Watch) } else { None };
-    let changed = || std::fs::metadata(path).ok().map(|m| m.last_write_time());
+    let changed = || std::fs::metadata(real(path)).ok().map(|m| m.last_write_time());
     let mut watched = watch();
     let mut stamp = changed();
     let mut last: Option<Result<Arc<Folder>, Trouble>> = None;
@@ -611,9 +628,13 @@ fn follow(path: &Path, stop: &Bell, again: &Bell, how: &Mutex<How>, tell: impl F
 
 /// The way to write a path that may be longer than 260 letters.
 fn long(path: &Path) -> String {
-    let p = path.to_string_lossy();
-    if p.len() < 240 || p.starts_with(r"\\?\") {
-        return p.into();
+    if path.as_os_str().len() < 240 && !odd(path) { path.to_string_lossy().into() } else { literal(path) }
+}
+
+fn literal(path: &Path) -> String {
+    let p = path.to_string_lossy().replace('/', "\\");
+    if p.starts_with(r"\\?\") {
+        return p;
     }
     p.strip_prefix(r"\\").map_or_else(|| format!(r"\\?\{p}"), |share| format!(r"\\?\UNC\{share}"))
 }
@@ -679,6 +700,49 @@ pub fn search(root: &Path, typed: &str, hidden: bool, stop: &AtomicBool, tell: i
         }
     });
     tell(Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner()).0), true);
+}
+
+/// Finds as they are after files were changed: `moved` says what went from where to where, and
+/// what went for good has nowhere to be. Whatever else is new and fits comes in, too.
+pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
+    let (root, wanted) = (fold(&f.path), Wanted::new(typed));
+    let by_name: HashMap<String, &Path> = moved.iter().map(|(from, to)| (fold(from), to.as_path())).collect();
+    let mut out = Folder::new(f.path.clone());
+    let there: RefCell<HashSet<String>> = RefCell::default();
+    let add = |out: &mut Folder, p: &Path| {
+        let (Some(name), Some(up)) = (p.file_name(), p.parent()) else { return };
+        let up = up.to_string_lossy();
+        // Letters of another size may take another number of bytes, so this counts them.
+        let Some(below) = fold(Path::new(&*up)).starts_with(&root).then(|| up.chars().skip(f.path.to_string_lossy().trim_end_matches('\\').chars().count()).collect::<String>()) else { return };
+        if !below.is_empty() && !below.starts_with('\\') {
+            return;
+        }
+        let Ok(m) = std::fs::symlink_metadata(real(p)) else { return };
+        if there.borrow_mut().insert(fold(p)) {
+            let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
+            out.push(OsStr::new(below.trim_start_matches('\\')), name, flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
+        }
+    };
+    for i in 0..f.items.len() {
+        let p = f.path(i);
+        // It may have gone together with a folder above it.
+        let gone = p.ancestors().take_while(|a| *a != f.path).find_map(|a| Some((a, *by_name.get(&fold(a))?)));
+        match gone {
+            None => {
+                there.borrow_mut().insert(fold(&p));
+                out.copy(f, i, OsStr::new(&*f.below(i)));
+            }
+            Some((_, to)) if to.as_os_str().is_empty() => {}
+            Some((a, to)) => add(&mut out, &p.strip_prefix(a).map_or_else(|_| to.into(), |rest| if rest.as_os_str().is_empty() { to.into() } else { to.join(rest) })),
+        }
+    }
+    let mut small = vec![];
+    for (_, to) in moved {
+        if to.file_name().is_some_and(|n| wanted.fits(n.as_encoded_bytes(), &mut small)) {
+            add(&mut out, to);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -757,5 +821,40 @@ mod tests {
         }
         let t = Instant::now();
         search(&path, "99", false, &AtomicBool::new(false), |f, end| println!("search: {} {end} {:?}", f.items.len(), t.elapsed()));
+    }
+
+    #[test]
+    fn some_names_are_not_what_windows_reads() {
+        let yes = |p: &str| odd(Path::new(p));
+        assert!(yes(r"C:\a\notes.") && yes(r"C:\a \b") && !yes(r"C:\a.b\..\.git") && !yes(r"C:\"));
+        assert_eq!(real(Path::new(r"C:\a\x.")), PathBuf::from(r"\\?\C:\a\x."));
+        assert_eq!(real(Path::new(r"\\pc\all\x ")), PathBuf::from(r"\\?\UNC\pc\all\x "));
+        assert_eq!(real(Path::new(r"C:\a\x")), PathBuf::from(r"C:\a\x"));
+        assert_eq!(fold(Path::new(r"C:/A\Ł\")), r"c:\a\ł");
+    }
+
+    #[test]
+    fn finds_follow_their_files() {
+        let root = std::env::temp_dir().join(format!("groundswell-mend-{}", std::process::id()));
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in [r"a\note 2", r"b\other", r"b\note 3", "note 4", "note x."] {
+            std::fs::write(real(&root.join(f)), "").unwrap();
+        }
+        // As a search found them, before most of it was changed.
+        let mut f = Folder::new(root.clone());
+        for (below, name) in [("", "note 1"), ("old", "note 2"), ("", "note 4"), ("c", "note 5")] {
+            f.push(OsStr::new(below), OsStr::new(name), 0, 0, 0);
+        }
+        let at = |p: &str| root.join(p);
+        let moved = [(at("note 1"), PathBuf::new()), (at("old"), at("a")), (at("c"), PathBuf::new()), (at("no find"), at(r"b\other")), (PathBuf::new(), at(r"B\note 3")), (PathBuf::new(), at("note 4"))];
+        let m = mend(&f, "note", &moved);
+        let all: Vec<_> = (0..m.items.len()).map(|i| String::from_utf8_lossy(m.key(i)).to_string()).collect();
+        assert_eq!(all, [r"a\note 2", "note 4", r"B\note 3"]);
+        let dot = read(&root, |_| true).unwrap();
+        assert!(dot.find(OsStr::new("note x.")).is_some());
+        std::fs::remove_file(real(&at("note x."))).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

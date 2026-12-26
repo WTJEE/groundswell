@@ -6,7 +6,7 @@ pub mod files;
 mod parts;
 pub mod tasks;
 
-use crate::sys::{apps, wide};
+use crate::sys::{act, apps, wide};
 use crate::ui::*;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -88,7 +88,17 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
         let body = body(window, cx);
         cx.new(|_| Frame { title, symbol, body })
     });
-    cx.on_window_closed(|cx, _| cx.quit()).detach();
+    // What is being copied goes on after the window is closed, and the process with it.
+    cx.set_quit_mode(QuitMode::Explicit);
+    cx.on_window_closed(|cx, _| {
+        let rested = act::rested();
+        cx.spawn(async move |cx| {
+            _ = rested.recv().await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let window = match window.await {
             Ok(w) => w,
@@ -100,6 +110,11 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
         if away() {
             let h = cx.update(|cx| sheet::settle(window, true, cx));
             if let Some(h) = h {
+                unsafe {
+                    // On no bar and in no list of windows: the person must not see it at all.
+                    let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                    SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize) | WS_EX_TOOLWINDOW.0 as isize);
+                }
                 unsafe { _ = SetWindowPos(h, None, -9000, 100, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) };
             }
         }
