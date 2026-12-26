@@ -25,6 +25,8 @@ pub enum Panel {
     Look,
     /// The last pictures of the screen.
     Shots,
+    /// The song that is playing, below the pointer.
+    Song,
 }
 
 /// A program on the bar with its open windows.
@@ -293,7 +295,11 @@ impl Hub {
                     return;
                 }
             }
-            Event::Apps(a) => self.apps = a,
+            Event::Apps(mut a) => {
+                a.extend(crate::app::all());
+                a.sort_by_cached_key(|a| a.name.to_lowercase());
+                self.apps = a;
+            }
             Event::Icon(id, i) => {
                 if let Some(old) = self.icons.insert(id, (paint(&i.small), paint(&i.big))) {
                     cx.drop_image(old.0, None);
@@ -425,7 +431,10 @@ impl Hub {
         if let Some(i) = self.icons.get(id) {
             return Some(i.clone());
         }
-        self.ask(id, open);
+        // Our own have a symbol instead.
+        if crate::app::symbol(id).is_none() {
+            self.ask(id, open);
+        }
         None
     }
 

@@ -120,7 +120,11 @@ impl Deck {
     }
 
     fn peeking(&self, cx: &App) -> Option<String> {
-        self.hub.read(cx).open.as_ref().and_then(|o| if let Panel::Peek(id) = &o.panel { Some(id.clone()) } else { None })
+        self.hub.read(cx).open.as_ref().and_then(|o| match &o.panel {
+            Panel::Peek(id) => Some(id.clone()),
+            Panel::Song => Some(song::KEY.into()),
+            _ => None,
+        })
     }
 
     /// Shows the windows of a program once the pointer rests on it, and hides them once it left.
@@ -141,11 +145,11 @@ impl Deck {
                     if this.turn != turn {
                         return false;
                     }
-                    let busy = this.hub.read(cx).open.as_ref().is_some_and(|o| !matches!(o.panel, Panel::Peek(_)));
+                    let busy = this.hub.read(cx).open.as_ref().is_some_and(|o| !matches!(o.panel, Panel::Peek(_) | Panel::Song));
                     match (&this.over, this.peeking(cx)) {
                         _ if busy => false,
                         (Some(id), now) if now.as_ref() != Some(id) => {
-                            let panel = Panel::Peek(id.clone());
+                            let panel = if id == song::KEY { Panel::Song } else { Panel::Peek(id.clone()) };
                             this.toggle(panel, x, cx);
                             false
                         }
@@ -242,6 +246,7 @@ impl Deck {
                 })
                 .size(px(side))
                 .into_any_element(),
+                None if crate::app::symbol(&g.id).is_some() => crate::app::tile(crate::app::symbol(&g.id).unwrap_or_default(), side * size).into_any_element(),
                 None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(pt(12.)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
             })
             .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w) / 2.0)).w(px(w)).h(px(2.5)).rounded_full().bg(colour)))
@@ -357,7 +362,7 @@ impl Render for Deck {
                 .child(words(format!("{:.0} GB", s.memory_used)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     close(&this.hub, cx);
-                    this.hub.read(cx).launch("taskmgr", false);
+                    this.hub.read(cx).launch("groundswell:--tasks", false);
                 })),
         );
 
@@ -382,7 +387,9 @@ impl Render for Deck {
                             Some(p) => picture(p, inner).size(px(inner - 10.)).into_any_element(),
                             None => div().size(px(inner - 10.)).flex().items_center().justify_center().child(icon("songs", 15., blue())).into_any_element(),
                         })
-                        .child(words(m.title.clone()).max_w(px(150.)).overflow_hidden().text_ellipsis())
+                        // A new title comes up from below.
+                        .child(words(m.title.clone()).relative().max_w(px(150.)).overflow_hidden().text_ellipsis().with_animation(ElementId::Name(format!("title {}", m.title).into()), Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()), |d, t| d.opacity(t).top(px(9. * (1. - t)))))
+                        .on_hover(cx.listener(|this, on: &bool, window, cx| this.hover(song::KEY.into(), *on, window.mouse_position().x, cx)))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx))),
                 )
                 .child(button("play", if m.playing { "pause" } else { "play" }, inner - 8.0).on_click(cx.listener(|this, _, _, cx| _ = this.hub.read(cx).player.send(media::Do::Toggle))))
