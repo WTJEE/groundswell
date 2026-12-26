@@ -45,12 +45,15 @@ fn lit(s: StyleRefinement) -> StyleRefinement {
 }
 
 impl Files {
-    /// Lets files be dropped here, from this window and from other programs.
+    /// Lets files be dropped here, and shows it.
     pub fn target<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
+        self.takes(el, to, cx).drag_over::<Drag>(|s, _, _, _| lit(s)).drag_over::<ExternalPaths>(|s, _, _, _| lit(s))
+    }
+
+    /// Lets files be dropped here, from this window and from other programs.
+    fn takes<E: InteractiveElement>(&self, el: E, to: PathBuf, cx: &mut Context<Self>) -> E {
         let (own, other) = (to.clone(), to);
-        el.drag_over::<Drag>(|s, _, _, _| lit(s))
-            .drag_over::<ExternalPaths>(|s, _, _, _| lit(s))
-            .on_drop(cx.listener(move |this, _: &Drag, window, cx| {
+        el.on_drop(cx.listener(move |this, _: &Drag, window, cx| {
                 let paths = std::mem::take(&mut this.dragged);
                 this.drop_into(&paths, &own, window.modifiers(), cx);
             }))
@@ -168,7 +171,7 @@ impl Files {
             .children(self.bar(cx))
             .children(self.band());
         let narrow = !self.store.grid && !empty;
-        div().size_full().flex().flex_col().children(narrow.then(|| self.heads(wide, cx))).child(self.target(area, here, cx))
+        div().size_full().flex().flex_col().children(narrow.then(|| self.heads(wide, cx))).child(self.takes(area, here, cx).drag_over::<ExternalPaths>(|s, _, _, _| s.bg(blue().opacity(0.07))))
     }
 
     /// The columns there is room for: date, kind and size.

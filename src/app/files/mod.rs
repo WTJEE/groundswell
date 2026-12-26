@@ -624,7 +624,9 @@ impl Files {
                 let key = old.key(i.filter(|i| (*i as usize) < old.items.len())? as usize);
                 (0..folder.items.len()).find(|n| folder.key(*n) == key).map(|n| n as u32)
             };
-            (t.cursor, t.anchor) = (same(t.cursor), same(t.anchor));
+            // Where something was deleted, the arrow keys go on from its place.
+            let near = || Some(*rows.shown.get(t.row_of(t.cursor?)?.min(rows.shown.len().checked_sub(1)?))?);
+            (t.cursor, t.anchor) = (same(t.cursor).or_else(near), same(t.anchor));
             if let Some(r) = self.rename.as_mut().filter(|r| r.tab == t.id) {
                 match folder.find(r.path.file_name().unwrap_or_default()) {
                     Some(i) => r.item = i as u32,
