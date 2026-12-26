@@ -43,6 +43,8 @@ pub struct Start {
     power: bool,
     sure: Option<Leave>,
     scroll: ScrollHandle,
+    /// The first lines come in one after the other.
+    born: std::time::Instant,
 }
 
 impl Start {
@@ -70,7 +72,7 @@ impl Start {
             .detach();
         }
         let hills = cx.new(|cx| Living::new(Kind::Hills, SIZE.0 - 24., 104., cx));
-        Self { hub, input, hills, question: 0, picked: None, choices: None, power: false, sure: None, scroll: ScrollHandle::new() }
+        Self { hub, input, hills, question: 0, picked: None, choices: None, power: false, sure: None, scroll: ScrollHandle::new(), born: std::time::Instant::now() }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -325,7 +327,12 @@ fn name(e: &Entry) -> String {
 }
 
 impl Render for Start {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let age = self.born.elapsed().as_secs_f32();
+        let moving = age < 0.6;
+        if moving {
+            window.request_animation_frame();
+        }
         let (entries, lines) = self.content(cx);
         let chosen = self.choices.and_then(|i| match entries.get(i) {
             Some(Entry::App(p)) => Some((i, p.clone())),
@@ -340,7 +347,8 @@ impl Render for Start {
                 _ => false,
             });
             // Both in one element, so that the lines keep their numbers.
-            rows.push(div().flex_none().child(row).children(below.map(|(_, p)| self.choose(p, cx))));
+            let there = if moving { flow::arrive(age, rows.len()) } else { 1. };
+            rows.push(div().flex_none().when(moving, |d| d.relative().top(px(26. * (1. - there))).opacity(there)).child(row).children(below.map(|(_, p)| self.choose(p, cx))));
         }
         div()
             .size_full()

@@ -2,6 +2,7 @@
 
 pub mod bar;
 pub mod day;
+pub mod flow;
 pub mod icons;
 pub mod input;
 pub mod living;
@@ -10,6 +11,7 @@ pub mod menu;
 pub mod peek;
 pub mod quick;
 pub mod sheet;
+pub mod song;
 pub mod stage;
 pub mod start;
 

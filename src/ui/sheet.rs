@@ -78,6 +78,7 @@ pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App)
         Panel::Quick => cx.new(|cx| quick::Quick::new(hub, window, cx)).into(),
         Panel::Day => cx.new(|cx| day::Day::new(hub, window, cx)).into(),
         Panel::Look => cx.new(|cx| look::Looks::new(hub, cx)).into(),
+        Panel::Song => cx.new(|cx| song::Player::new(hub, true, cx)).into(),
         Panel::Menu(target) => cx.new(|cx| menu::Menu::new(hub, target, window, cx)).into(),
         Panel::Peek(id) => cx.new(|cx| peek::Peek::new(hub, id, window, cx)).into(),
     }
@@ -89,6 +90,7 @@ pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
         Panel::Quick => quick::SIZE,
         Panel::Day => day::SIZE,
         Panel::Look => look::SIZE,
+        Panel::Song => song::SIZE,
         Panel::Menu(target) => menu::size(hub, target),
         Panel::Peek(id) => peek::size(hub, id),
     }
@@ -100,17 +102,19 @@ pub struct Shape {
     pub small: bool,
     /// Only as high as what is in it. The size from `measure` is the most it may take.
     pub fits: bool,
+    /// Comes up from behind the bar as a whole.
+    pub tall: bool,
 }
 
 pub fn shape(panel: &Panel) -> Shape {
-    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_)), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look) }
+    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Look), tall: matches!(panel, Panel::Start) }
 }
 
 /// How long a panel takes to leave.
 pub const LEAVE: Duration = Duration::from_millis(130);
 
 /// The ground every panel stands on. It rises from behind the bar and sinks back there.
-pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits }: Shape, leaving: bool) -> impl IntoElement {
+pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits, tall }: Shape, leaving: bool) -> impl IntoElement {
     let round = if small { 14. } else { ROUND };
     let shadow = |a, y: f32, blur: f32| BoxShadow { color: black().opacity(a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false };
     div()
@@ -130,10 +134,14 @@ pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits }: Sha
         .occlude()
         .with_animation(
             ElementId::from((id.into(), if leaving { "leave" } else { "arrive" })),
-            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else { 300 })).with_easing(ease_out_quint()) },
+            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else if tall { 380 } else { 300 })).with_easing(ease_out_quint()) },
             move |e, t| {
                 let way = if small { 10. } else { 70. };
-                if leaving { e.opacity(1. - t).top(px(way * 0.5 * t)) } else { e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)) }
+                match (leaving, tall) {
+                    (true, _) => e.opacity(1. - t).top(px(way * 0.5 * t)),
+                    (_, true) => e.top(relative(1. - t)),
+                    _ => e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)),
+                }
             },
         )
 }
@@ -238,7 +246,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
     let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
     let spot = spot(hub.read(cx), &panel, x, s);
     let shape = shape(&panel);
-    let focus = !matches!(panel, Panel::Peek(_)) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
+    let focus = !matches!(panel, Panel::Peek(_) | Panel::Song) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
     let (me, what) = (hub.clone(), panel.clone());
     hub.update(cx, |hub, cx| {
         hub.open = Some(Open { panel: panel.clone(), monitor, x, window: None });
