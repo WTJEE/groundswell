@@ -48,6 +48,8 @@ pub struct Keep {
     pub plans: Vec<Plan>,
     /// The Windows key opens the menu.
     pub win_key: bool,
+    /// Our Files stand in for the Explorer: with the Windows key and E, its icon, and folders.
+    pub win_e: bool,
     pub look: Look,
     pub shots: Shots,
 }
@@ -73,7 +75,7 @@ impl Default for Shots {
 
 impl Default for Keep {
     fn default() -> Self {
-        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, look: Look::default(), shots: Shots::default() }
+        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, win_e: true, look: Look::default(), shots: Shots::default() }
     }
 }
 
@@ -82,10 +84,14 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Groundswell")))
 }
 
-/// Where pictures of the screen wait until they are thrown away. Too much to roam with a profile.
+/// For what is too much to roam with a profile.
+pub fn local() -> Option<PathBuf> {
+    std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Groundswell")))
+}
+
+/// Where pictures of the screen wait until they are thrown away.
 pub fn shots() -> Option<PathBuf> {
-    let base = std::env::var_os("GROUNDSWELL_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Groundswell")))?;
-    Some(base.join("Shots"))
+    Some(local()?.join("Shots"))
 }
 
 fn file() -> Option<PathBuf> {

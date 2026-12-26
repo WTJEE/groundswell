@@ -186,6 +186,10 @@ impl Files {
     /// The columns there is room for: date, kind and size.
     fn widths(&self, wide: f32) -> [f32; 3] {
         let mut w = self.store.columns.map(|c| c * self.store.text as f32 / 100.);
+        // Many finds have the same name, and only the folder tells them apart.
+        if self.tab().deep() {
+            w[1] = w[1].max((wide * 0.34).min(520.));
+        }
         for i in [1, 0, 2] {
             if wide - w.iter().sum::<f32>() < 200. {
                 w[i] = 0.;
@@ -195,7 +199,7 @@ impl Files {
     }
 
     fn heads(&self, wide: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let sort = self.store.sort;
+        let sort = self.sort_of(self.tab());
         let head = |by: By, label: &'static str, cx: &mut Context<Self>| {
             let on = sort.by == by;
             div()
@@ -527,8 +531,11 @@ impl Files {
     /// Instead of a list: why there is none.
     fn nothing(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.tab();
+        let (everywhere, missing) = t.find.as_ref().map_or((false, false), |f| (f.everywhere, !f.missing.is_empty()));
         let (symbol, head, more): (&str, String, String) = match &t.state {
             State::Reading => ("folder", "Reading…".into(), String::new()),
+            _ if everywhere && missing && !matches!(t.state, State::Trouble(_)) => ("search", "Getting to know your files".into(), "The names on your drives are collected once. That takes a minute or two, and from then on every search is done at once.".into()),
+            State::Part if everywhere => ("search", String::new(), String::new()),
             State::Part if t.deep() => ("search", "Looking through the folders below…".into(), String::new()),
             State::Part => ("folder", "Reading…".into(), String::new()),
             State::Trouble(Trouble::Missing) => ("folder", "This folder does not exist".into(), "It may have been moved, renamed or deleted.".into()),
@@ -536,6 +543,7 @@ impl Files {
             State::Trouble(Trouble::Away) => ("disk", "This drive is not there".into(), "It opens by itself as soon as it is connected.".into()),
             State::Trouble(Trouble::File) => ("file", "This is a file, not a folder".into(), String::new()),
             State::Trouble(Trouble::Other(why)) => ("info", "This folder cannot be read".into(), why.clone()),
+            State::Ready if t.deep() && everywhere => ("search", "Nothing found".into(), "No file or folder on your drives has a name like this.".into()),
             State::Ready if t.deep() => ("search", "Nothing found".into(), "No name in here or in the folders below contains this.".into()),
             State::Ready if !t.typed.is_empty() => ("search", "Nothing with this name in here".into(), "Press Enter to look through the folders below, too.".into()),
             State::Ready if !t.folder.items.is_empty() => ("eye", "Everything in here is hidden".into(), "Press Ctrl+H to see it.".into()),

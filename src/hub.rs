@@ -204,6 +204,11 @@ impl Hub {
                 hub.save();
             }
             keys::WIN_KEY.store(hub.keep.win_key, std::sync::atomic::Ordering::Relaxed);
+            keys::WIN_E.store(hub.keep.win_e, std::sync::atomic::Ordering::Relaxed);
+            sys::doors::set(hub.keep.win_e);
+            if !desk::looking_only() {
+                sys::find::tend();
+            }
             apps::watch(tx.clone());
             apps::list(tx.clone());
             stats::start(tx.clone());
@@ -553,6 +558,7 @@ impl Hub {
                 let hub = cx.entity();
                 cx.defer(move |cx| crate::ui::start_key(&hub, cx));
             }
+            Event::Explore => self.launch("groundswell:--files --front", false),
             Event::Colour(c) => {
                 self.colour = c.filter(|c| !c.1).map(|c| c.0);
                 if let Some((c, true)) = c {
@@ -777,6 +783,16 @@ impl Hub {
     pub fn use_win_key(&mut self, on: bool, cx: &mut Context<Self>) {
         self.keep.win_key = on;
         keys::WIN_KEY.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.save();
+        cx.notify();
+    }
+
+    pub fn use_win_e(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.keep.win_e = on;
+        keys::WIN_E.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !self.demo {
+            sys::doors::set(on);
+        }
         self.save();
         cx.notify();
     }

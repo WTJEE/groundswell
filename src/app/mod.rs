@@ -37,7 +37,12 @@ pub fn tile(symbol: &str, side: f32) -> Div {
 pub fn start(address: &str) -> bool {
     let Some(what) = address.strip_prefix(SCHEME) else { return false };
     let (word, rest) = what.split_once(' ').unwrap_or((what, ""));
-    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(word).args((!rest.is_empty()).then_some(rest)).spawn());
+    // What comes behind a word is one thing, even with spaces in it.
+    let rest = match rest.strip_prefix("--front") {
+        Some(path) => vec!["--front", path.trim()],
+        None => vec![rest],
+    };
+    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(word).args(rest.iter().filter(|r| !r.is_empty())).spawn());
     if let Err(e) = started {
         eprintln!("{what} did not start: {e}");
     }
@@ -66,7 +71,7 @@ pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
         }
     }
     match word {
-        "--files" => open("Files", "folder", files::size(), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.iter().find(|a| !a.starts_with("--")).cloned(), window, cx)).into()),
+        "--files" => open("Files", "folder", files::size(), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.iter().find(|a| !a.starts_with("--")).cloned(), rest.iter().find_map(|a| a.strip_prefix("--find=")).map(str::to_string), window, cx)).into()),
         "--tasks" => open("Tasks", "gauge", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| tasks::Tasks::new(window, cx)).into()),
         _ => open("Cleaner", "trash", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| clean::Clean::new(window, cx)).into()),
     }
@@ -74,6 +79,11 @@ pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
 
 /// Opens a window with our own title bar around `body`. The process ends with it.
 fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut App, body: impl FnOnce(&mut Window, &mut App) -> AnyView + 'static) {
+    // It may remember a larger screen than this one.
+    let size = cx.primary_display().map_or(size, |d| {
+        let all = d.bounds().size;
+        gpui::size(size.width.min(all.width * 0.96), size.height.min(all.height * 0.88))
+    });
     let bounds = if away() { Bounds::new(point(px(-9000.), px(100.)), size) } else { Bounds::centered(None, size, cx) };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -107,6 +117,12 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
                 return cx.update(|cx| cx.quit());
             }
         };
+        // Windows opens a window behind the others if a shortcut asked for it, and no click.
+        if !away() && std::env::args().any(|a| a == "--front") {
+            if let Some(h) = cx.update(|cx| sheet::settle(window, true, cx)) {
+                apps::show(h.0 as isize);
+            }
+        }
         if away() {
             let h = cx.update(|cx| sheet::settle(window, true, cx));
             if let Some(h) = h {

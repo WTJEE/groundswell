@@ -11,7 +11,6 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{self, BufWriter};
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
@@ -433,7 +432,7 @@ impl Keeper {
             }
             Do::Folder(id) => {
                 if let Some(s) = self.find(id) {
-                    _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", s.path.display())).spawn();
+                    super::procs::reveal(&s.path.to_string_lossy());
                 }
             }
             Do::Save(id) => {

@@ -33,7 +33,7 @@ pub struct Player {
 impl Player {
     pub fn new(hub: Entity<Hub>, alone: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&hub, |this: &mut Self, hub, cx| {
-            if this.alone && hub.read(cx).media.is_none() {
+            if this.alone && hub.read(cx).media.is_none() && sheet::is_open(&hub, &Panel::Song, cx) {
                 close(&this.hub, cx);
             }
             cx.notify();

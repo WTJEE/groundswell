@@ -1,7 +1,7 @@
 //! The windows of a program, seen before they are opened.
 
 use super::*;
-use crate::hub::{Group, Hub};
+use crate::hub::{Group, Hub, Panel};
 use crate::sys::apps::Win;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -82,7 +82,7 @@ impl Peek {
         cx.observe(&hub, move |this, hub, cx| {
             let windows = hub.read(cx).group(&this.id).map(|g| g.windows).unwrap_or_default();
             this.thumbs.borrow_mut().retain(|h, _| windows.iter().any(|w| w.hwnd == *h));
-            if had && windows.is_empty() {
+            if had && windows.is_empty() && sheet::is_open(&hub, &Panel::Peek(this.id.clone()), cx) {
                 close(&this.hub, cx);
             }
             cx.notify();

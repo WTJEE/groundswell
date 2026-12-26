@@ -20,12 +20,15 @@ impl Files {
         let t = self.tab();
         let wide = f32::from(window.viewport_size().width) - self.side_width(window);
         let grid = self.store.grid;
+        let find_wide = (wide * 0.42).clamp(230., 420.);
         let find = t.find.as_ref().map(|f| {
+            let everywhere = f.everywhere;
             div()
                 .flex_none()
-                .w(px((wide * 0.3).clamp(150., 260.)))
+                .w(px(find_wide))
                 .h(px(34.))
-                .px(px(10.))
+                .pl(px(10.))
+                .pr(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -33,6 +36,7 @@ impl Files {
                 .bg(ink(0.07))
                 .child(icon("search", 16., blue()))
                 .child(div().flex_1().min_w_0().child(f.input.clone()))
+                .child(link("find-where", if everywhere { "Everywhere" } else { "This folder" }).tooltip(move |_, cx| cx.new(|_| Tip(if everywhere { "Look in this folder  (Ctrl+F)" } else { "Look on all drives  (Ctrl+Shift+F)" })).into()).on_click(cx.listener(move |this, _, window, cx| this.act(if everywhere { Act::Find } else { Act::FindAll }, window, cx))))
                 .child(button("find-off", "close", 22.).on_click(cx.listener(|this, _, window, cx| this.shut_find(window, cx))))
         });
         let tools = div()
@@ -45,7 +49,7 @@ impl Files {
             .child(self.tool("back-tool", "back", "Back", Act::Back, !t.back.is_empty(), cx))
             .child(self.tool("ahead-tool", "right", "Forward", Act::Forward, !t.forward.is_empty(), cx))
             .child(self.tool("up-tool", "up", "Up", Act::Up, t.path.parent().is_some(), cx))
-            .child(div().flex_1().min_w_0().px(px(6.)).child(self.path(wide - 330. - if find.is_some() { 200. } else { 0. }, cx)))
+            .child(div().flex_1().min_w_0().px(px(6.)).child(self.path(wide - 330. - if find.is_some() { find_wide - 40. } else { 0. }, cx)))
             .map(|d| match find {
                 Some(f) => d.child(f),
                 None => d.child(self.tool("find-tool", "search", "Find  (Ctrl+F)", Act::Find, true, cx)),
@@ -145,9 +149,15 @@ impl Files {
 
     pub fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.tab();
-        let going = t.find.as_ref().is_some_and(|f| f.going);
+        // Answers from everywhere come faster than anybody could stop them.
+        let going = t.find.as_ref().is_some_and(|f| f.going && !f.everywhere);
+        let everywhere = t.find.as_ref().filter(|f| f.everywhere);
         let n = t.rows.shown.len();
-        let mut words = if t.deep() {
+        let mut words = if let Some(f) = everywhere.filter(|_| t.deep()) {
+            let more = if n == FIRST { ", the best ones first. Enter shows all" } else if n >= folder::MOST { ", and there are more" } else { "" };
+            let wait = if f.missing.is_empty() { String::new() } else { format!("   {} still being read", f.missing.iter().map(|m| m.trim_end_matches('\\')).collect::<Vec<_>>().join(" ")) };
+            format!("{} found{more}{wait}", kinds::count(n))
+        } else if t.deep() {
             format!("{} found{}", kinds::count(n), if going { " so far" } else if n >= folder::MOST { ", and there are more" } else { "" })
         } else if !t.typed.is_empty() {
             format!("{} of {}. Enter looks in the folders below", kinds::count(n), kinds::items(t.rows.all.len()))

@@ -109,8 +109,8 @@ impl Files {
     }
 
     pub fn view_menu(&self) -> Vec<Line> {
-        let s = &self.store;
-        let sort = |by, label| Line::Check(if s.sort.down { "down" } else { "expand" }, label, Act::Sort(by), s.sort.by == by);
+        let (s, now) = (&self.store, self.sort_of(self.tab()));
+        let sort = |by, label| Line::Check(if now.down { "down" } else { "expand" }, label, Act::Sort(by), now.by == by);
         vec![
             Line::Check("list", "List", Act::Grid(false), !s.grid),
             Line::Check("grid", "Pictures", Act::Grid(true), s.grid),

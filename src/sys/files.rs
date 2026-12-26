@@ -1,10 +1,11 @@
 //! Finds files by name.
 //!
-//! Many computers have the search service of Windows switched off, so the names are read
-//! from the disk when the first question comes, and forgotten when no more follow.
+//! The names of all drives are asked first, see `find`. Until those were collected, the ones at
+//! home are read from the disk when the first question comes, and forgotten when no more follow.
 
-use super::{Event, Tx, thread};
+use super::{Event, Tx, find, thread};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -120,22 +121,71 @@ impl Names {
     }
 }
 
+/// How many files the menu shows.
+const SHOWN: usize = 6;
+
+/// The best finds on all drives.
+fn everywhere(f: &find::Finder, typed: &str) -> Vec<Hit> {
+    let found = f.find(typed, None, false, 5_000, &Default::default());
+    let mut names: HashMap<String, usize> = HashMap::new();
+    // Programs are above already, so their links are left out. Others may have been deleted.
+    let all = (0..found.items.len()).filter(|i| !matches!(found.ext(*i), "lnk" | "url")).map(|i| (found.name(i).into_owned(), found.path(i)));
+    // Hundreds may be called the same, and two of a kind say enough.
+    let some = all.filter(|(n, _)| {
+        let seen = names.entry(n.to_lowercase()).or_default();
+        *seen += 1;
+        *seen < 3
+    });
+    some.filter(|(_, p)| p.symlink_metadata().is_ok()).take(SHOWN).map(|(name, p)| Hit { name, path: p.to_string_lossy().into_owned() }).collect()
+}
+
 /// Answers the latest question only.
 pub fn start(tx: Tx) -> mpsc::Sender<(u64, String)> {
     const FRESH: Duration = Duration::from_secs(180);
     let (send, asked) = mpsc::channel::<(u64, String)>();
     thread("files", move || {
         let mut names: Option<(Names, Instant)> = None;
+        let mut all: Option<find::Finder> = None;
         loop {
-            let first = if names.is_some() { asked.recv_timeout(FRESH) } else { asked.recv().map_err(Into::into) };
+            let first = if names.is_some() || all.is_some() { asked.recv_timeout(FRESH) } else { asked.recv().map_err(Into::into) };
             let mut q = match first {
                 Ok(q) => q,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    names = None;
+                    (names, all) = (None, None);
                     continue;
                 }
                 Err(_) => return,
             };
+            while let Ok(next) = asked.try_recv() {
+                q = next;
+            }
+            // One letter fits everything.
+            if q.1.trim().chars().count() < 2 {
+                if tx.send_blocking(Event::Files(q.0, vec![])).is_err() {
+                    return;
+                }
+                continue;
+            }
+            if all.is_none() {
+                all = find::Finder::open();
+                if all.is_none() {
+                    find::start(true);
+                }
+            }
+            if let Some(f) = all.as_mut() {
+                // What was known before is told at once, and what is new a moment later.
+                let first = everywhere(f, &q.1);
+                if tx.send_blocking(Event::Files(q.0, first.clone())).is_err() {
+                    return;
+                }
+                if f.refresh() {
+                    let now = everywhere(f, &q.1);
+                    if now != first && tx.send_blocking(Event::Files(q.0, now)).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             // Typing goes on for a moment.
             std::thread::sleep(Duration::from_millis(60));
             while let Ok(next) = asked.try_recv() {
@@ -150,7 +200,7 @@ pub fn start(tx: Tx) -> mpsc::Sender<(u64, String)> {
                 while let Ok(next) = asked.try_recv() {
                     q = next;
                 }
-                hits = names.as_ref().map(|n| n.0.find(&q.1, 5)).unwrap_or_default();
+                hits = names.as_ref().map(|n| n.0.find(&q.1, SHOWN)).unwrap_or_default();
             }
             if tx.send_blocking(Event::Files(q.0, hits)).is_err() {
                 return;

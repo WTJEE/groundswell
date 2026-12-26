@@ -15,6 +15,7 @@ use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABM_NEW, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage};
@@ -32,6 +33,12 @@ pub static TRIAL: AtomicBool = AtomicBool::new(false);
 /// the computer: start programs, move their windows, change settings or music, or end Windows.
 pub fn looking_only() -> bool {
     TRIAL.load(SeqCst)
+}
+
+/// Whether a game or a film has the whole screen, or somebody gives a talk.
+pub fn playing() -> bool {
+    use windows::Win32::UI::Shell::*;
+    matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE))
 }
 
 /// How high the bar should be, in points.
@@ -99,21 +106,94 @@ pub fn reveal(on: bool) {
     }
 }
 
-/// Hides a taskbar that came back without telling anyone.
-pub fn keep_away() {
-    if AWAY.load(SeqCst) {
-        show(&taskbars(), false);
+/// Our own bars, which nothing of the taskbar may cover.
+static OURS: Mutex<Vec<isize>> = Mutex::new(vec![]);
+
+pub fn ours(all: Vec<isize>) {
+    *OURS.lock().unwrap() = all;
+}
+
+/// Puts our bars above everything again. The taskbar may come back in front of them.
+fn raise() {
+    for h in OURS.lock().unwrap().iter().map(|h| HWND(*h as *mut c_void)) {
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
+                _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            }
+        }
     }
 }
 
-/// Explorer shows its bar again after a restart and with some of its panels.
-pub fn shown_again(h: HWND) {
-    if AWAY.load(SeqCst) && matches!(super::apps::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Button") {
-        let bars = taskbars();
-        if bars.contains(&h) || start_buttons(&bars).contains(&h) {
-            unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
-        }
+/// Hides a taskbar that came back. True if there was one. Only Explorer can take it away, and
+/// it may be busy, so our bars go in front of it in the meantime.
+fn keep_away() -> bool {
+    if !AWAY.load(SeqCst) {
+        return false;
     }
+    let bars = taskbars();
+    let back = bars.iter().any(|h| unsafe { IsWindowVisible(*h) }.as_bool());
+    if back {
+        raise();
+    }
+    show(&bars, false);
+    back
+}
+
+/// Explorer shows its bar again after a restart and with some of its panels.
+unsafe extern "system" fn shown_again(_: HWINEVENTHOOK, _: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object == 0 && matches!(super::apps::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Button") && keep_away() {
+        unsafe { SetTimer(None, 0, 40, Some(still_there)) };
+    }
+}
+
+/// Looks after a moment whether Explorer has listened.
+unsafe extern "system" fn still_there(_: HWND, _: u32, timer: usize, _: u32) {
+    if !keep_away() {
+        unsafe { _ = KillTimer(None, timer) };
+    }
+}
+
+/// Keeps the taskbar away, on a thread that has nothing else to do.
+pub fn watch_taskbar() {
+    if TRIAL.load(SeqCst) {
+        return;
+    }
+    thread("taskbar", || unsafe {
+        let (mut of, mut hook) = (0, HWINEVENTHOOK::default());
+        SetTimer(None, 0, 1000, None);
+        loop {
+            // Explorer may have been started anew, and then it is another process.
+            let mut pid = 0;
+            if let Some(h) = taskbars().first() {
+                GetWindowThreadProcessId(*h, Some(&mut pid));
+            }
+            if pid != 0 && pid != of {
+                if !hook.is_invalid() {
+                    _ = UnhookWinEvent(hook);
+                }
+                hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(shown_again), pid, 0, WINEVENT_OUTOFCONTEXT);
+                of = pid;
+            }
+            keep_away();
+            loop {
+                let mut m = MSG::default();
+                if !GetMessageW(&mut m, None, 0, 0).as_bool() {
+                    return;
+                }
+                DispatchMessageW(&m);
+                // The one without a function of its own is the slow one.
+                if m.message == WM_TIMER && m.lParam.0 == 0 {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Whether a window of ours stands somewhere else than it should.
+pub fn is_moved(h: isize, to: [i32; 4]) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(HWND(h as *mut c_void), &mut r) }.is_ok() && [r.left, r.top, r.right, r.bottom] != to
 }
 
 /// Whether someone still uses the Windows taskbar or something that opened from it.
@@ -157,7 +237,20 @@ pub fn guard(pid: u32) {
         }
     }
     kept.into_iter().for_each(release);
-    taskbar(true);
+    super::doors::after(Some(pid));
+    // Another bar may have started in the meantime.
+    if !another_bar() {
+        taskbar(true);
+    }
+}
+
+/// The name under which a bar is known to all processes. Tests with a home of their own do not count.
+pub fn known_as() -> PCWSTR {
+    if std::env::var_os("GROUNDSWELL_HOME").is_some() { w!("Local\\GroundswellTest") } else { w!("Local\\GroundswellBar") }
+}
+
+fn another_bar() -> bool {
+    unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, known_as()).map(|h| _ = CloseHandle(h)).is_ok() }
 }
 
 static GUARD: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);

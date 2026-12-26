@@ -282,7 +282,7 @@ fn slowly(path: &Path) -> Result<Folder, Trouble> {
 const BARE: &[u8; 192] = b"aaaaaaaceeeeiiiidnoooooxouuuuytsaaaaaaaceeeeiiiidnoooooxouuuuytyaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
 
 /// A name in small bare letters, for searching.
-fn bare(name: &[u8], out: &mut Vec<u8>) {
+pub fn bare(name: &[u8], out: &mut Vec<u8>) {
     out.clear();
     if name.is_ascii() {
         return out.extend(name.iter().map(u8::to_ascii_lowercase));
@@ -321,6 +321,8 @@ fn natural(name: &[u8], small: &mut Vec<u8>, out: &mut Vec<u8>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum By {
+    /// Finds as they came, the best one first.
+    Best,
     Name,
     Date,
     Kind,
@@ -336,6 +338,9 @@ pub struct Sort {
 
 /// The order in which to show what is in a folder. Folders come first.
 pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
+    if sort.by == By::Best {
+        return (0..f.items.len() as u32).collect();
+    }
     // The names, ready for comparing, for each part of the folder in one piece.
     const PART: usize = 4096;
     let keys: Vec<(Vec<u8>, Vec<u32>)> = f
@@ -370,6 +375,7 @@ pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
         .map(|i| {
             let it = &f.items[i as usize];
             let first = match sort.by {
+                By::Best => 0,
                 By::Name => {
                     let (k, mut first) = (key(i), [0; 8]);
                     let n = k.len().min(8);
@@ -391,27 +397,36 @@ pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
     all.into_iter().map(|a| a.2).collect()
 }
 
-/// What someone looks for: a part of a name, or a pattern with * and ?.
+/// What someone looks for: words that are all in a name, or a pattern with * and ?.
 pub struct Wanted {
-    text: Vec<u8>,
-    pattern: bool,
+    pub text: Vec<u8>,
+    pub words: Vec<Vec<u8>>,
+    pub pattern: bool,
 }
 
 impl Wanted {
     pub fn new(typed: &str) -> Self {
         let mut text = vec![];
         bare(typed.trim().as_bytes(), &mut text);
-        Self { pattern: text.contains(&b'*') || text.contains(&b'?'), text }
+        let words = text.split(|b| *b == b' ').filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
+        Self { pattern: text.contains(&b'*') || text.contains(&b'?'), words, text }
     }
 
     pub fn fits(&self, name: &[u8], small: &mut Vec<u8>) -> bool {
         bare(name, small);
-        if self.pattern {
-            return glob(&self.text, small);
-        }
-        let Some(first) = self.text.first() else { return true };
-        small.len() >= self.text.len() && small[..=small.len() - self.text.len()].iter().enumerate().any(|(i, c)| c == first && small[i..].starts_with(&self.text))
+        self.fits_bare(small)
     }
+
+    /// The same for a name in small bare letters.
+    pub fn fits_bare(&self, name: &[u8]) -> bool {
+        if self.pattern { glob(&self.text, name) } else { self.words.iter().all(|w| place(w, name, 0).is_some()) }
+    }
+}
+
+/// Where a word is in a name, from some letter on.
+pub fn place(word: &[u8], name: &[u8], from: usize) -> Option<usize> {
+    let (first, last) = (*word.first()?, name.len().checked_sub(word.len())?);
+    (from..=last).find(|i| name[*i] == first && name[*i..].starts_with(word))
 }
 
 fn glob(pattern: &[u8], name: &[u8]) -> bool {
@@ -702,6 +717,19 @@ pub fn search(root: &Path, typed: &str, hidden: bool, stop: &AtomicBool, tell: i
     tell(Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner()).0), true);
 }
 
+/// Finds with their sizes and times. What is no longer there is left out.
+pub fn facts(f: &Folder, stop: &AtomicBool) -> Folder {
+    let all: Vec<Option<std::fs::Metadata>> = (0..f.items.len()).into_par_iter().map(|i| if stop.load(Relaxed) { None } else { std::fs::symlink_metadata(real(&f.path(i))).ok() }).collect();
+    let mut out = Folder::new(f.path.clone());
+    for (i, m) in all.into_iter().enumerate().filter_map(|(i, m)| Some((i, m?))) {
+        let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
+        // SAFETY: as in `Folder::path`.
+        let below = unsafe { OsStr::from_encoded_bytes_unchecked(&f.bytes(i)[..(f.items[i].leaf as usize).saturating_sub(1)]) };
+        out.push(below, f.os_name(i), flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
+    }
+    out
+}
+
 /// Finds as they are after files were changed: `moved` says what went from where to where, and
 /// what went for good has nowhere to be. Whatever else is new and fits comes in, too.
 pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
@@ -714,7 +742,7 @@ pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
         let up = up.to_string_lossy();
         // Letters of another size may take another number of bytes, so this counts them.
         let Some(below) = fold(Path::new(&*up)).starts_with(&root).then(|| up.chars().skip(f.path.to_string_lossy().trim_end_matches('\\').chars().count()).collect::<String>()) else { return };
-        if !below.is_empty() && !below.starts_with('\\') {
+        if !below.is_empty() && !below.starts_with('\\') && !f.path.as_os_str().is_empty() {
             return;
         }
         let Ok(m) = std::fs::symlink_metadata(real(p)) else { return };

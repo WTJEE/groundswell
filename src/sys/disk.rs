@@ -39,6 +39,7 @@ pub struct Entry<'a> {
     pub folder: bool,
     /// A link, a junction or a mounted drive: something that leads elsewhere.
     pub link: bool,
+    pub hidden: bool,
     /// Only looking inside would fetch it from the cloud.
     pub cloud: bool,
     /// The same for all names of one file.
@@ -82,6 +83,7 @@ pub fn list(path: &[u16], room: &mut Room, mut f: impl FnMut(Entry)) -> Result<(
                     folder: has(FILE_ATTRIBUTE_DIRECTORY),
                     // For links the size of the extended attributes is the kind of link. One bit says that it stands for something else.
                     link: has(FILE_ATTRIBUTE_REPARSE_POINT) && e.EaSize & 0x2000_0000 != 0,
+                    hidden: has(FILE_ATTRIBUTE_HIDDEN),
                     cloud: has(FILE_ATTRIBUTE_RECALL_ON_OPEN) || has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) || has(FILE_ATTRIBUTE_OFFLINE),
                     id: e.FileId as u64,
                     newest: e.CreationTime.max(e.LastWriteTime).max(e.ChangeTime),

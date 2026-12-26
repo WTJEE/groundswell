@@ -1,6 +1,6 @@
 [package]
 name = "groundswell"
-version = "0.3.0"
+version = "0.4.1"
 edition = "2024"
 description = "A taskbar for Windows in Rust and GPUI"
 
@@ -10,6 +10,7 @@ gpui_platform = "0.3.0"
 anyhow = "1.0.105"
 async-channel = "2.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+memchr = "2.8.4"
 raw-window-handle = "0.6.2"
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -92,7 +93,17 @@ winresource = "0.1"
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
+# What people get: everything is optimised together, which takes minutes and makes it smaller.
 [profile.release]
 debug = 0
-incremental = true
 opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# For trying things out: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

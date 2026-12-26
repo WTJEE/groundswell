@@ -202,10 +202,6 @@ unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obje
     if (object != 0 || child != 0) && event != EVENT_SYSTEM_FOREGROUND || hwnd.is_invalid() {
         return;
     }
-    if event == EVENT_OBJECT_SHOW {
-        // Explorer likes to bring its bar back.
-        super::desk::shown_again(hwnd);
-    }
     // Only windows of their own matter, not the parts inside them.
     if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd && event != EVENT_OBJECT_DESTROY {
         return;
@@ -307,7 +303,9 @@ pub fn open(what: &str, elevated: bool) {
     }
     let what = what.to_string();
     thread("open", move || {
-        if crate::app::start(&what) {
+        // The Explorer means our Files, if that is wanted.
+        let ours = !elevated && super::keys::WIN_E.load(std::sync::atomic::Ordering::Relaxed) && super::doors::is_explorer(&what);
+        if crate::app::start(if ours { "groundswell:--files --front" } else { &what }) {
             return;
         }
         com_shell();

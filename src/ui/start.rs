@@ -19,6 +19,8 @@ const ICON: f32 = 40.0;
 enum Entry {
     App(Pin),
     File(Hit),
+    /// All files with this name.
+    More(String),
     Web(String),
 }
 
@@ -125,10 +127,14 @@ impl Start {
         let pins = hub.keep.pins.iter().flatten().filter(|p| !hub.apps.iter().any(|a| a.id.eq_ignore_ascii_case(&p.id))).cloned();
         let mut apps: Vec<(u8, usize, Pin)> = hub.apps.iter().cloned().map(Pin::from).chain(pins).filter_map(|p| Some((rank(&p.name, &query)?, p.name.len(), p))).collect();
         apps.sort_by_key(|a| (a.0, a.1));
+        // Few letters may stand for a program, as in "vsc". In more of them that is mere chance.
+        let sure = if query.chars().count() < 5 { apps.len() } else { apps.partition_point(|a| a.0 < 3) };
+        let loose = apps.split_off(sure);
+        let files = if hub.files.0 == self.question { &hub.files.1[..] } else { &[] };
         entries.extend(apps.into_iter().take(7).map(|a| Entry::App(a.2)));
-        if hub.files.0 == self.question {
-            entries.extend(hub.files.1.iter().cloned().map(Entry::File));
-        }
+        entries.extend(files.iter().cloned().map(Entry::File));
+        entries.extend(loose.into_iter().take(3).map(|a| Entry::App(a.2)));
+        entries.push(Entry::More(query.clone()));
         entries.push(Entry::Web(query));
         lines.extend((0..entries.len()).map(Line::One));
         (entries, lines)
@@ -145,6 +151,7 @@ impl Start {
         let what = match e {
             Entry::App(p) => p.open.clone(),
             Entry::File(h) => h.path.clone(),
+            Entry::More(q) => format!("groundswell:--files --find={q}"),
             Entry::Web(q) => format!("https://www.google.com/search?q={}", files::encoded(q)),
         };
         self.hub.read(cx).launch(&what, elevated);
@@ -198,6 +205,7 @@ impl Start {
         let (pair, symbol) = match e {
             Entry::App(p) => (hub.icon(&p.id, Some(&p.open)), "windows"),
             Entry::File(h) => (hub.icon(&h.path, Some(&h.path)), "file"),
+            Entry::More(_) => (None, "search"),
             Entry::Web(_) => (None, "globe"),
         };
         if let Entry::App(p) = e
@@ -257,7 +265,8 @@ impl Start {
                 let e = &entries[*i];
                 let kind = match e {
                     Entry::App(_) => "Program".to_string(),
-                    Entry::File(h) => h.path.rsplit('\\').nth(1).unwrap_or_default().to_string(),
+                    Entry::File(h) => above(&h.path),
+                    Entry::More(_) => "Opens Files".to_string(),
                     Entry::Web(_) => "Opens your browser".to_string(),
                 };
                 self.entry(*i, e, cx)
@@ -332,10 +341,18 @@ impl Start {
     }
 }
 
+/// The last two folders of a path.
+fn above(path: &str) -> String {
+    let mut parts = path.rsplit('\\').skip(1);
+    let last = parts.next().unwrap_or_default();
+    parts.next().map_or_else(|| format!("{last}\\"), |p| format!("{p}\\{last}"))
+}
+
 fn name(e: &Entry) -> String {
     match e {
         Entry::App(p) => p.name.clone(),
         Entry::File(h) => h.name.clone(),
+        Entry::More(q) => format!("All files with “{q}”"),
         Entry::Web(q) => format!("Search the web for “{q}”"),
     }
 }
@@ -391,5 +408,13 @@ impl Render for Start {
             )
             .child(div().id("programs").flex_1().min_h_0().mt(px(6.)).flex().flex_col().overflow_y_scroll().track_scroll(&self.scroll).children(rows))
             .child(self.foot(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn folders_of_a_file() {
+        assert_eq!([r"C:\a\b\c.txt", r"C:\a\c.txt", r"C:\c.txt"].map(super::above), [r"a\b", r"C:\a", r"C:\"]);
     }
 }

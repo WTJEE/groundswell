@@ -378,7 +378,7 @@ impl Clean {
             .flex()
             .gap(px(2.))
             .when(!on, |d| d.opacity(0.).group_hover("space", |s| s.opacity(1.)))
-            .child(button(("show", i), "outside", 30.).tooltip(|_, cx| tip("Show in Explorer", cx)).on_click(cx.listener(move |this, _, _, cx| {
+            .child(button(("show", i), "outside", 30.).tooltip(|_, cx| tip("Show in its folder", cx)).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 if let Some(p) = this.space.path(&show).filter(|_| !this.demo) {
                     procs::reveal(&p.to_string_lossy());

@@ -46,6 +46,8 @@ pub enum Act {
     GoTab(PathBuf),
     Path,
     Find,
+    /// On all drives.
+    FindAll,
     Grid(bool),
     Hidden,
     Sort(By),
@@ -91,6 +93,7 @@ pub fn of_key(key: &str, m: Modifiers, typing: bool) -> Option<Act> {
     if only(true, false, true) {
         return match key {
             "n" => Some(Act::NewFolder),
+            "f" => Some(Act::FindAll),
             "c" if !typing => Some(Act::CopyPath),
             _ => None,
         };
@@ -353,7 +356,8 @@ impl Files {
             Act::Go(path) => self.go(path, None, window, cx),
             Act::GoTab(path) => self.new_tab(path, false, window, cx),
             Act::Path => self.type_path(window, cx),
-            Act::Find => self.find(window, cx),
+            Act::Find => self.find(false, window, cx),
+            Act::FindAll => self.find(true, window, cx),
             Act::Grid(on) => {
                 let top = self.first_row();
                 self.store.grid = on;
@@ -366,9 +370,14 @@ impl Files {
                 self.rearrange_all(cx);
             }
             Act::Sort(by) => {
+                // Finds leave the order in which they came.
+                let came = self.sort_of(self.tab()).by == By::Best;
+                if let Some(f) = &mut self.tab_mut().find {
+                    f.best = false;
+                }
                 let s = &mut self.store.sort;
                 // Dates and sizes are more useful from the top.
-                *s = if s.by == by { crate::sys::folder::Sort { by, down: !s.down } } else { crate::sys::folder::Sort { by, down: matches!(by, By::Date | By::Size) } };
+                *s = if s.by == by && came { *s } else if s.by == by { crate::sys::folder::Sort { by, down: !s.down } } else { crate::sys::folder::Sort { by, down: matches!(by, By::Date | By::Size) } };
                 self.keep(cx);
                 self.rearrange_all(cx);
             }

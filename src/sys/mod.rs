@@ -11,12 +11,15 @@ pub mod clip;
 pub mod desk;
 pub mod dib;
 pub mod disk;
+pub mod doors;
 pub mod drag;
 pub mod files;
+pub mod find;
 pub mod folder;
 pub mod icons;
 pub mod keys;
 pub mod load;
+pub mod mail;
 pub mod media;
 pub mod paste;
 pub mod pictures;
@@ -50,6 +53,8 @@ pub enum Event {
     Files(u64, Vec<files::Hit>),
     /// The Windows key was pressed alone.
     Start,
+    /// The Windows key was pressed with E.
+    Explore,
     /// The colour below the pointer, and whether it was chosen.
     Colour(Option<([u8; 3], bool)>),
 }

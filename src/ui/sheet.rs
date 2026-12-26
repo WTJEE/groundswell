@@ -193,12 +193,22 @@ impl Render for Sheet {
 }
 
 /// Closes whatever is open.
+/// Whether this panel is the one that is open, and not one that is on its way out. One that
+/// closes itself whenever the hub changes has to ask first, or it goes on doing so forever.
+pub fn is_open(hub: &Entity<Hub>, panel: &Panel, cx: &App) -> bool {
+    hub.read(cx).open.as_ref().is_some_and(|o| o.panel == *panel)
+}
+
 pub fn close(hub: &Entity<Hub>, cx: &mut App) {
     let hub = hub.clone();
     cx.defer(move |cx| {
         let open = hub.update(cx, |h, cx| {
-            cx.notify();
-            h.open.take()
+            let open = h.open.take();
+            // Nothing closed is nothing new.
+            if open.is_some() {
+                cx.notify();
+            }
+            open
         });
         if let Some(w) = open.and_then(|o| o.window) {
             if let Some(w) = w.downcast::<Sheet>() {

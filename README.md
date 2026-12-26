@@ -36,7 +36,7 @@ Right-click an empty spot on the bar and choose **Make it yours**. Then click an
 Take a picture of the screen as you always do. It appears on the bar, and from there you can drag it into a chat, a mail or a folder. A click shows the latest ones. Copies are kept for a day, an hour or a week, as you like; your own Screenshots folder is left alone.
 
 **Start** (or the Windows key)
-- Type to find programs and files, or to search the web. Arrow keys and Enter are enough.
+- Type to find programs and the files on all your drives, or to search the web. Arrow keys and Enter are enough.
 - Pinned programs, recent files, all programs, lock and power.
 
 **Quick settings**
@@ -54,7 +54,11 @@ They are in the menu of the bar and in the search. Each runs on its own and cost
 
 ![Files](docs/files.png)
 
-A quick file explorer: tabs, list and grid with previews, a search through everything below a folder, and a look inside with the space bar. The first files of a folder with 100,000 of them are there as soon as the window is. Rename, move and delete can be undone, and deleting goes to the Recycle Bin unless you ask for more.
+A quick file explorer: tabs, list and grid with previews, a search that is faster than typing, and a look inside with the space bar. The first files of a folder with 100,000 of them are there as soon as the window is. Rename, move and delete can be undone, and deleting goes to the Recycle Bin unless you ask for more.
+
+While the bar runs, Files stands in for File Explorer: the Windows key with E, the icon of File Explorer and folders on the desktop or in other programs open it, as a tab if a window is there already. When the bar ends, folders open in File Explorer again. **Files instead of File Explorer** in the menu of the bar switches this off. Some programs ask File Explorer directly, and still get it.
+
+Ctrl+Shift+F finds names on all drives while you type, Ctrl+F in this folder and with Enter below it. Several words may stand in any order, `*.pdf` works, and nobody has to type marks: `lodz` finds `Łódź`. On a computer with four drives, four million names on the first of them are looked through in 2 to 30 ms.
 
 **Tasks**
 
@@ -70,11 +74,11 @@ Looks for what can go: temporary files, crash reports, previews, caches of brows
 
 ## Good to know
 
-- **It changes no setting of Windows.** The Windows taskbar is only hidden, and Groundswell stands in its place. If the bar is higher, it asks Windows for the difference, so windows end where the bar begins. A second tiny process gives everything back if Groundswell ever ends unexpectedly. By hand: `Groundswell.exe --restore`.
+- **It leaves Windows as it was.** The Windows taskbar is only hidden, and Groundswell stands in its place. If the bar is higher, it asks Windows for the difference, so windows end where the bar begins. That folders open in Files is written in your own part of the registry, only while the bar runs. A second tiny process gives everything back if Groundswell ever ends unexpectedly. By hand: `Groundswell.exe --restore`.
 - **Background programs** tell Groundswell about their icon, and Groundswell tells Windows. Those that run as administrator do not take clicks from it; **Show the Windows taskbar** in the menu of the bar helps there.
 - **It rests when you do.** The waves stop in battery saving, during a game or a film in full screen, and after a minute without a key or the mouse.
 - **Your data stays here.** Nothing is sent anywhere. The list of copied text lives in memory only and skips what password managers mark as secret. Pins, to-dos, plans and sizes are in `%APPDATA%\Groundswell\groundswell.json`, copies of screenshots in `%LOCALAPPDATA%\Groundswell\Shots`.
-- **File names** are read when you first search and forgotten after three minutes without a search.
+- **File names** are collected once by a program of its own that runs for a minute or two behind everything else, and are packed into one file for each drive. After that nothing watches the disk: Windows keeps a journal of what changed, and a search reads only that. Drives without a journal, often external ones, are read again twice a day. The names never leave your computer.
 - **It is light.** Panels and programs draw only when something changes. The waves are most of the work; **Waves** in the editor can turn them off or tie them to music.
 - **Brightness** works for screens that can be controlled through their cable, and for laptop screens.
 

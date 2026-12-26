@@ -17,10 +17,10 @@ mod store;
 mod top;
 
 use crate::sys::act::{Done, Job};
-use crate::sys::folder::{self, DIR, Folder, How, News, Reader, Rows, Trouble, fold};
+use crate::sys::folder::{self, By, DIR, Folder, How, News, Reader, Rows, Trouble, fold};
 use crate::sys::pictures::{Picture, Whose};
 use crate::sys::places::{self, Drive, Place};
-use crate::sys::{paste, thread};
+use crate::sys::{find, mail, paste, thread};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::*;
 use acts::{Act, of_key};
@@ -44,12 +44,16 @@ pub enum Word {
     /// The number of the tab, and of the folder in it.
     News(u64, u64, News),
     /// Finds of a search so far, and whether that is all.
-    Found(u64, u64, Arc<Folder>, Rows, bool),
+    Found(u64, u64, Arc<Folder>, Rows, folder::Sort, bool),
     Rows(u64, Arc<Folder>, How, Rows),
     Places(Vec<Place>),
     Drives(Vec<Drive>),
     Picture(Whose, Picture),
     Done((u64, u64), Job, Done, Option<usize>),
+    /// Somebody opened this folder somewhere else.
+    Open(PathBuf),
+    /// Drives whose names are still being collected.
+    Missing(u64, u64, Vec<String>),
     /// Finds of a search after files were changed.
     Mended(u64, u64, Arc<Folder>, Rows),
     /// The pinned folders that were written, and those that all windows have together.
@@ -77,8 +81,17 @@ enum State {
     Trouble(Trouble),
 }
 
+/// So many finds everywhere are shown while somebody types.
+pub const FIRST: usize = 2_000;
+
 struct Find {
     input: Entity<TextInput>,
+    /// On all drives, and not only below this folder.
+    everywhere: bool,
+    /// The best finds stand first, until somebody wants another order.
+    best: bool,
+    /// Drives that nobody has read yet.
+    missing: Vec<String>,
     /// Set while the folders below are or were searched.
     deep: Option<Arc<AtomicBool>>,
     going: bool,
@@ -320,6 +333,13 @@ fn place(typed: &str, here: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Lets a window that is open already show what these arguments ask for.
+pub fn hand_over(args: &[String]) -> bool {
+    let here = std::env::current_dir().unwrap_or_default();
+    let home = || std::env::var_os("USERPROFILE").map(PathBuf::from);
+    args.iter().find(|a| !a.starts_with("--")).and_then(|a| place(a, &here)).or_else(home).is_some_and(|p| mail::give(&p))
+}
+
 /// With GROUNDSWELL_TIMES set, says how long after the start of the program something was.
 fn time(what: impl FnOnce() -> String) {
     use windows::Win32::Foundation::FILETIME;
@@ -336,7 +356,8 @@ fn time(what: impl FnOnce() -> String) {
 }
 
 impl Files {
-    pub fn new(folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `find` is what to look for on all drives at once.
+    pub fn new(folder: Option<String>, find: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let demo = super::demo();
         let mut store = if demo { Store { pinned: demo::pinned(), ..Default::default() } } else { Store::load() };
         if demo && std::env::args().any(|a| a == "--grid") {
@@ -419,7 +440,18 @@ impl Files {
             let here = std::env::current_dir().unwrap_or_default();
             folder.and_then(|f| place(&f, &here)).unwrap_or_else(home)
         };
+        if !demo {
+            let tx = me.tx.clone();
+            mail::listen(me.window, move |path| _ = tx.send_blocking(Word::Open(path)));
+        }
         me.new_tab(start, true, window, cx);
+        if let Some(typed) = find {
+            me.find(true, window, cx);
+            if let Some(f) = &me.tab().find {
+                f.input.clone().update(cx, |i, cx| i.set_text(&typed, cx));
+            }
+            me.search(cx);
+        }
         me
     }
 
@@ -434,7 +466,11 @@ impl Files {
     /// How the contents of a tab are arranged now.
     fn how(&self, t: &Tab) -> How {
         // Finds were chosen while they were searched.
-        if t.deep() { How { sort: self.store.sort, hidden: true, typed: String::new() } } else { How { sort: self.store.sort, hidden: self.store.hidden, typed: t.typed.clone() } }
+        if t.deep() { How { sort: self.sort_of(t), hidden: true, typed: String::new() } } else { How { sort: self.store.sort, hidden: self.store.hidden, typed: t.typed.clone() } }
+    }
+
+    fn sort_of(&self, t: &Tab) -> folder::Sort {
+        if t.find.as_ref().is_some_and(|f| f.best && f.deep.is_some()) { folder::Sort { by: By::Best, down: false } } else { self.store.sort }
     }
 
     /// Remembers the settings, a moment later, because most changes come in rows.
@@ -631,7 +667,7 @@ impl Files {
                     }
                 }
             }
-            Word::Found(id, turn, folder, rows, end) => {
+            Word::Found(id, turn, folder, rows, sort, end) => {
                 let Some(at) = self.tabs.iter().position(|t| t.id == id && t.turn == turn) else { return };
                 self.shows(at, folder, rows, cx);
                 let t = &mut self.tabs[at];
@@ -639,10 +675,25 @@ impl Files {
                 t.sorted = None;
                 if let Some(f) = &mut t.find {
                     f.going = !end;
+                    // Folder by folder nobody knows yet which is the best.
+                    f.best &= sort.by == By::Best;
                     if end {
                         let late = std::mem::take(&mut f.late);
                         self.mend(at, late);
                     }
+                }
+                // Another order was chosen in the meantime.
+                if end && self.sort_of(&self.tabs[at]) != sort {
+                    self.rearrange(at, cx);
+                }
+            }
+            Word::Open(path) => match self.tabs.iter().position(|t| fold(&t.path) == fold(&path) && !t.deep()) {
+                Some(at) => self.show_tab(at, window, cx),
+                None => self.new_tab(path, true, window, cx),
+            },
+            Word::Missing(id, turn, drives) => {
+                if let Some(f) = self.tabs.iter_mut().find(|t| t.id == id && t.turn == turn).and_then(|t| t.find.as_mut()) {
+                    f.missing = drives;
                 }
             }
             Word::Mended(id, turn, folder, rows) => {
@@ -749,7 +800,7 @@ impl Files {
 
     /// Brings the finds of a search up to date, on another thread.
     fn mend(&mut self, at: usize, moved: Vec<(PathBuf, PathBuf)>) {
-        let sort = self.store.sort;
+        let sort = self.sort_of(&self.tabs[at]);
         let t = &mut self.tabs[at];
         let Some(f) = t.find.as_mut().filter(|f| f.deep.is_some() && !moved.is_empty()) else { return };
         if f.going {
@@ -926,35 +977,19 @@ impl Files {
         cx.notify();
     }
 
-    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(f) = &self.tab().find {
-            let focus = f.input.read(cx).focus.clone();
-            return window.focus(&focus, cx);
+    fn find(&mut self, everywhere: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.tab_mut().find {
+            let (focus, other) = (f.input.read(cx).focus.clone(), std::mem::replace(&mut f.everywhere, everywhere) != everywhere);
+            window.focus(&focus, cx);
+            if other {
+                self.asked(window, cx);
+            }
+            return;
         }
-        let input = cx.new(|cx| TextInput::new("Find in this folder", false, cx));
+        let input = cx.new(|cx| TextInput::new("Find files", false, cx));
         window.focus(&input.read(cx).focus.clone(), cx);
         let heard = cx.subscribe_in(&input, window, |this, input, e: &InputEvent, window, cx| match e {
-            InputEvent::Changed => {
-                let now = this.now;
-                let text = input.read(cx).text().trim().to_string();
-                if this.tab().deep() {
-                    // Back to the folder itself.
-                    let input = input.clone();
-                    let find = this.tab_mut().find.take();
-                    this.load(now, None, cx);
-                    if let Some(mut f) = find {
-                        if let Some(stop) = f.deep.take() {
-                            stop.store(true, Relaxed);
-                        }
-                        f.going = false;
-                        this.tab_mut().find = Some(f);
-                    }
-                    window.focus(&input.read(cx).focus.clone(), cx);
-                }
-                this.tab_mut().typed = text;
-                this.rearrange(now, cx);
-                cx.notify();
-            }
+            InputEvent::Changed => this.asked(window, cx),
             InputEvent::Enter => {
                 if input.read(cx).text().trim().is_empty() {
                     this.shut_find(window, cx);
@@ -964,11 +999,41 @@ impl Files {
             }
             InputEvent::Escape => this.shut_find(window, cx),
         });
-        self.tab_mut().find = Some(Find { input, deep: None, going: false, typed: String::new(), late: vec![], _heard: heard });
+        self.tab_mut().find = Some(Find { input, everywhere, best: false, missing: vec![], deep: None, going: false, typed: String::new(), late: vec![], _heard: heard });
+        cx.notify();
+    }
+
+    /// Something else was typed, or it is to be looked for elsewhere.
+    fn asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.now;
+        let Some(f) = &self.tab().find else { return };
+        let (text, everywhere) = (f.input.read(cx).text().trim().to_string(), f.everywhere);
+        if everywhere && !text.is_empty() {
+            // The names of all drives are at hand, so every letter gets its answer.
+            return self.search(cx);
+        }
+        if self.tab().deep() {
+            // Back to the folder itself.
+            let find = self.tab_mut().find.take();
+            self.load(now, None, cx);
+            if let Some(mut f) = find {
+                if let Some(stop) = f.deep.take() {
+                    stop.store(true, Relaxed);
+                }
+                (f.going, f.best) = (false, false);
+                window.focus(&f.input.read(cx).focus.clone(), cx);
+                self.tab_mut().find = Some(f);
+            }
+        }
+        self.tab_mut().typed = text;
+        self.rearrange(now, cx);
         cx.notify();
     }
 
     fn shut_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().filter(|t| t.find.is_some()).count() == 1 {
+            find::forget();
+        }
         let now = self.now;
         window.focus(&self.focus, cx);
         let keep = self.tab().picked.iter().next().map(|i| self.tab().folder.path(i as usize));
@@ -988,20 +1053,27 @@ impl Files {
         cx.notify();
     }
 
-    /// Looks through all folders below this one.
+    /// Looks through all folders below this one, or everywhere.
     fn search(&mut self, cx: &mut Context<Self>) {
         let hidden = self.store.hidden;
-        let sort = self.store.sort;
+        let own = self.store.sort;
         let tx = self.tx.clone();
         let t = &mut self.tabs[self.now];
         let Some(f) = &mut t.find else { return };
         let typed = f.input.read(cx).text().trim().to_string();
+        let again = f.deep.is_some();
         if let Some(old) = f.deep.take() {
             old.store(true, Relaxed);
         }
         let stop = Arc::new(AtomicBool::new(false));
         f.deep = Some(stop.clone());
         f.going = true;
+        let everywhere = f.everywhere;
+        // Enter once more asks for all there are.
+        let most = if everywhere && f.typed != typed { FIRST } else { folder::MOST };
+        // Whoever chose an order for these finds keeps it while typing.
+        let best = f.best || !again;
+        f.best = best;
         t.turn += 1;
         t.reader = None;
         f.typed = typed.clone();
@@ -1010,16 +1082,21 @@ impl Files {
         t.wait = None;
         t.state = State::Part;
         t.top = None;
-        (t.folder, t.rows, t.sorted) = (Arc::new(Folder::new(t.path.clone())), Rows::default(), None);
-        t.picked.clear();
-        (t.cursor, t.anchor) = (None, None);
+        if everywhere && again {
+            // The old finds stay for the blink until the new ones are there.
+            t.fresh = true;
+        } else {
+            (t.folder, t.rows, t.sorted) = (Arc::new(Folder::new(t.path.clone())), Rows::default(), None);
+            t.picked.clear();
+            (t.cursor, t.anchor) = (None, None);
+        }
         let (id, turn, root) = (t.id, t.turn, t.path.clone());
         self.end_band(id);
         thread("search", move || {
             let begun = Instant::now();
-            let tell = |found: Arc<Folder>, end: bool| {
+            let sorted = |found: Arc<Folder>, end: bool, sort: folder::Sort| {
                 // While more comes, nothing moves away from where it is.
-                let rows = if end {
+                let rows = if end || sort.by == By::Best {
                     folder::arrange(&found, &How { sort, hidden: true, typed: String::new() })
                 } else {
                     let all = Arc::new((0..found.items.len() as u32).collect::<Vec<_>>());
@@ -1028,9 +1105,70 @@ impl Files {
                 if end {
                     time(|| format!("{} found in {:?}", found.items.len(), begun.elapsed()));
                 }
-                _ = tx.send_blocking(Word::Found(id, turn, found, rows, end));
+                _ = tx.send_blocking(Word::Found(id, turn, found, rows, sort, end));
             };
-            if super::demo() { demo::search(&root, &typed, tell) } else { folder::search(&root, &typed, hidden, &stop, tell) }
+            let first = if best { folder::Sort { by: By::Best, down: false } } else { own };
+            if super::demo() {
+                return demo::search(&root, &typed, |f, end| sorted(f, end, first));
+            }
+            let mut asked = false;
+            loop {
+                let mut names = find::OPEN.lock().unwrap_or_else(|e| e.into_inner());
+                if stop.load(Relaxed) && everywhere {
+                    return;
+                }
+                if names.as_ref().is_none_or(|f| !f.whole()) {
+                    *names = find::Finder::open();
+                }
+                let below = (!everywhere).then_some(&*root);
+                if let Some(f) = names.as_mut() {
+                    // What was known before is there at once. What is new follows.
+                    if everywhere && !asked {
+                        sorted(Arc::new(f.find(&typed, below, hidden, most, &stop)), false, first);
+                    }
+                    f.refresh();
+                    if everywhere || f.knows(&root) {
+                        let found = f.find(&typed, below, hidden, most, &stop);
+                        drop(names);
+                        if found.items.len() > FIRST {
+                            sorted(Arc::new(found.clone()), false, first);
+                        }
+                        let found = folder::facts(&found, &stop);
+                        if everywhere && stop.load(Relaxed) {
+                            return;
+                        }
+                        sorted(Arc::new(found), true, first);
+                    } else {
+                        drop(names);
+                    }
+                } else {
+                    drop(names);
+                }
+                if !everywhere {
+                    break;
+                }
+                let missing = find::Finder::missing();
+                let done = missing.is_empty();
+                _ = tx.send_blocking(Word::Missing(id, turn, missing));
+                if done {
+                    return;
+                }
+                if !std::mem::replace(&mut asked, true) {
+                    find::start(true);
+                }
+                let before = find::Finder::missing().len();
+                while find::Finder::missing().len() == before {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                }
+            }
+            // Where nobody tells what changes, all folders are looked through.
+            let known = find::OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.knows(&root));
+            if !known {
+                folder::search(&root, &typed, hidden, &stop, |f, end| sorted(f, end, own));
+            }
         });
         cx.notify();
     }

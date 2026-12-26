@@ -493,9 +493,16 @@ pub fn services() -> HashMap<u32, Vec<String>> {
     out
 }
 
-/// Shows a file in the Explorer.
+/// Shows a file in its folder, in our Files or in the Explorer.
 pub fn reveal(path: &str) {
+    if super::desk::looking_only() {
+        return;
+    }
     let path = path.to_string();
+    if crate::keep::Keep::load().win_e {
+        crate::app::start(&format!("groundswell:--files --front {path}"));
+        return;
+    }
     super::thread("reveal", move || {
         super::com_shell();
         unsafe {

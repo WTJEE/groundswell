@@ -21,7 +21,6 @@ use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
 
 /// Static weights cut from Inter (SIL Open Font License).
 const INTER: [&[u8]; 4] = [
@@ -35,14 +34,21 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--guard", pid] => return pid.parse().map(desk::guard).unwrap_or(()),
-        ["--restore"] => return desk::taskbar(true),
+        ["--names", ref rest @ ..] => return sys::find::collect(rest.contains(&"now")),
+        ["--restore"] => {
+            sys::doors::after(None);
+            return desk::taskbar(true);
+        }
         ["--stage", ..] => return run(move |cx| stage(&args[1..], cx)),
         ["--trial"] => {
             desk::TRIAL.store(true, std::sync::atomic::Ordering::SeqCst);
             return run(bars);
         }
         [word @ ("--files" | "--tasks" | "--clean"), ..] => {
-            let (word, rest) = (word.to_string(), args[1..].iter().filter(|a| *a != "--demo").cloned().collect());
+            let (word, rest) = (word.to_string(), args[1..].iter().filter(|a| *a != "--demo").cloned().collect::<Vec<_>>());
+            if word == "--files" && rest.iter().any(|a| a == "--front") && app::files::hand_over(&rest) {
+                return;
+            }
             if !app::demo() {
                 ui::paint_all(keep::Keep::load().look.colour);
             }
@@ -53,9 +59,7 @@ fn main() {
         _ => {}
     }
     // One bar is enough. Windows forgets the name when the program ends.
-    // Tests with a home of their own do not count.
-    let name = if std::env::var_os("GROUNDSWELL_HOME").is_some() { w!("Local\\GroundswellTest") } else { w!("Local\\GroundswellBar") };
-    let first = unsafe { CreateMutexW(None, false, name).is_ok() && GetLastError() != ERROR_ALREADY_EXISTS };
+    let first = unsafe { CreateMutexW(None, false, desk::known_as()).is_ok() && GetLastError() != ERROR_ALREADY_EXISTS };
     if !first {
         return;
     }
@@ -66,6 +70,7 @@ fn main() {
     run(bars);
     keep::Keep::finish();
     desk::release_all();
+    sys::doors::after(Some(std::process::id()));
     desk::taskbar(true);
 }
 
@@ -123,6 +128,8 @@ struct Bars {
     screens: Vec<Screen>,
     open: Vec<(Screen, WindowHandle<Bar>)>,
     hidden: HashMap<isize, bool>,
+    /// Counts how often the bars were made, so that one that comes late is not taken for a new one.
+    turn: u32,
 }
 
 fn bars(cx: &mut App) {
@@ -131,6 +138,7 @@ fn bars(cx: &mut App) {
     let hub = cx.new(|cx| Hub::new(false, main.scale, cx));
     if !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst) {
         sys::keys::start(hub.read(cx).sender());
+        desk::watch_taskbar();
     }
     let all = cx.new(|_| Bars::default());
     arrange(&all, &hub, cx);
@@ -156,13 +164,26 @@ fn bars(cx: &mut App) {
             }
             cx.update(|cx| {
                 arrange(&all, &hub, cx);
-                if !hub.read(cx).revealed {
-                    desk::keep_away();
-                }
+                back(&all, &hub, cx);
             });
         }
     })
     .detach();
+}
+
+/// Windows moves windows about when a screen goes to sleep or a game changes its size, and does
+/// not always put them back.
+fn back(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
+    if hub.read(cx).editing() {
+        return;
+    }
+    let open = all.read(cx).open.clone();
+    let places: Vec<_> = open.into_iter().filter_map(|(s, w)| Some((w.update(cx, |_, w, _| sheet::hwnd(w)).ok()??.0 as isize, s))).collect();
+    let moved = places.iter().any(|(h, s)| desk::is_moved(*h, [s.all[0], s.top, s.all[2], s.all[3]]));
+    desk::ours(places.into_iter().map(|p| p.0).collect());
+    if moved {
+        stand(all, hub, &[], cx);
+    }
 }
 
 /// Gives every screen its bar, and follows when screens come and go.
@@ -193,7 +214,9 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     }
     sheet::close(hub, cx);
     desk::release_all();
+    let turn = all.read(cx).turn + 1;
     for (_, old) in all.update(cx, |a, _| {
+        a.turn = turn;
         a.screens = screens.clone();
         a.hidden.clear();
         std::mem::take(&mut a.open)
@@ -202,10 +225,10 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     }
     for s in screens {
         let (w, h) = (s.all[2] - s.all[0], s.all[3] - s.top);
-        let hub = hub.clone();
+        let (hub, bar_hub) = (hub.clone(), hub.clone());
         let opened = cx.open_window(sheet::options(w as f32 / s.scale, h as f32 / s.scale, false), move |window, cx| {
             sheet::strip(window, false);
-            cx.new(|cx| Bar::new(hub, s, cx))
+            cx.new(|cx| Bar::new(bar_hub, s, cx))
         });
         let all = all.clone();
         cx.spawn(async move |cx| {
@@ -221,7 +244,7 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
             let at = cx.update(|cx| {
                 let wanted = all.update(cx, |a, _| {
                     // Its height may have changed while the window was on its way.
-                    let now = a.screens.iter().find(|n| same(n, &s)).copied();
+                    let now = a.screens.iter().find(|n| a.turn == turn && same(n, &s)).copied();
                     a.open.extend(now.map(|s| (s, window)));
                     now
                 });
@@ -232,6 +255,7 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
                 desk::reserve(at.0 as isize, &now);
                 // Windows' own bar leaves once ours is there.
                 desk::taskbar(false);
+                cx.update(|cx| back(&all, &hub, cx));
                 if now != s {
                     _ = window.update(cx, |bar, _, cx| bar.refit(now, cx));
                 }

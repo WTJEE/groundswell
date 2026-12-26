@@ -13,6 +13,10 @@ pub const OWN: usize = 0x6E5_3E11;
 
 /// Whether the Windows key alone opens the menu of Groundswell.
 pub static WIN_KEY: AtomicBool = AtomicBool::new(true);
+/// Whether the Windows key with E opens our Files.
+pub static WIN_E: AtomicBool = AtomicBool::new(true);
+/// E is held down, and Windows does not know.
+static HELD: AtomicBool = AtomicBool::new(false);
 static TELL: OnceLock<Tx> = OnceLock::new();
 static DOWN: AtomicBool = AtomicBool::new(false);
 static MORE: AtomicBool = AtomicBool::new(false);
@@ -33,6 +37,26 @@ pub fn with_win(key: u8) {
 unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+        if code >= 0 && k.dwExtraInfo != OWN && k.vkCode == VK_E.0 as u32 {
+            let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+            if matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP) {
+                if HELD.swap(false, Relaxed) {
+                    return LRESULT(1);
+                }
+            } else if HELD.load(Relaxed) {
+                return LRESULT(1);
+            } else if WIN_E.load(Relaxed) && (down(VK_LWIN) || down(VK_RWIN)) && ![VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(down) {
+                HELD.store(true, Relaxed);
+                MORE.store(true, Relaxed);
+                // Otherwise Windows takes the Windows key for one that was pressed alone.
+                let mask = VIRTUAL_KEY(0xE8);
+                SendInput(&[stroke(mask, false), stroke(mask, true)], size_of::<INPUT>() as i32);
+                if let Some(tx) = TELL.get() {
+                    _ = tx.try_send(Event::Explore);
+                }
+                return LRESULT(1);
+            }
+        }
         if code >= 0 && k.dwExtraInfo != OWN && WIN_KEY.load(Relaxed) {
             let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
             let up = matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP);
