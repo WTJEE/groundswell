@@ -341,7 +341,7 @@ impl Files {
         cx.on_release(|this, _| if !super::demo() { this.store.save() }).detach();
         let start = if demo {
             (me.places, me.drives) = (demo::usual(), demo::drives());
-            folder.map_or_else(|| me.places[0].path.clone(), |f| me.places[0].path.join(f))
+            folder.and_then(|f| place(&f, &me.places[0].path)).unwrap_or_else(|| me.places[0].path.clone())
         } else {
             let tx = me.tx.clone();
             thread("places", move || {
