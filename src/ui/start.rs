@@ -200,6 +200,11 @@ impl Start {
             Entry::File(h) => (hub.icon(&h.path, Some(&h.path)), "file"),
             Entry::Web(_) => (None, "globe"),
         };
+        if let Entry::App(p) = e
+            && let Some(s) = crate::app::symbol(&p.id)
+        {
+            return crate::app::tile(s, size).into_any_element();
+        }
         match pair {
             Some((small, big)) => img(if size > 30. { big } else { small }).size(px(size)).flex_none().into_any_element(),
             None => div().size(px(size)).flex_none().flex().items_center().justify_center().rounded(px(size * 0.26)).bg(ink(0.07)).child(icon(symbol, size * 0.56, ink(SOFT))).into_any_element(),

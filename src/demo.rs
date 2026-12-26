@@ -2,9 +2,11 @@
 
 use crate::hub::Hub;
 use crate::keep::{Pin, Plan, Task};
+use crate::sys::shots::Shot;
 use crate::sys::{Pixels, apps, audio, desk, files, media, stats, tray};
+use gpui::App;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const EXPLORER: &str = "Microsoft.Windows.Explorer";
 const NOTEPAD: &str = "{F38BF404-1D43-42F2-9305-67DE0B28FC23}\\notepad.exe";
@@ -72,7 +74,63 @@ fn badge(rgb: [u8; 3], hole: f32) -> Pixels {
     Pixels { w: N as u32, h: N as u32, bgra: Arc::new(out) }
 }
 
-pub fn fill(hub: &mut Hub) {
+/// A made-up picture of a screen: a chart, a letter, a map or a window with code.
+fn scene(id: u64, w: u32, h: u32) -> Pixels {
+    let (hue, kind) = ((id * 5 % 12) as f32 / 12., id % 4);
+    let tint = |k: f32| -> [f32; 3] { [0., 0.33, 0.67].map(|o| 0.5 + 0.5 * ((hue + o + k * 0.12) * std::f32::consts::TAU).cos()) };
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for i in 0..w * h {
+        let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        let back: [f32; 3] = tint(y).map(|c| 0.10 + 0.55 * c * (0.35 + 0.65 * (1. - y)) + 0.10 * x);
+        // A window in the middle of the desktop, with its bar at the top.
+        let (u, v) = ((x - 0.11) / 0.78, (y - 0.13) / 0.72);
+        let inside = (0. ..1.).contains(&u) && (0. ..1.).contains(&v);
+        let c = if !inside {
+            back
+        } else if v < 0.085 {
+            if u < 0.10 && (u * 40.).fract() > 0.45 && (0.028..0.058).contains(&v) { [0.55, 0.60, 0.70] } else { [0.17, 0.18, 0.22] }
+        } else {
+            let (a, line) = (tint(0.4), (v * 17.).floor());
+            let long = 0.25 + 0.6 * ((line * 12.9898 + id as f32 * 3.1).sin() * 43758.547).fract().abs();
+            let text = (v * 17.).fract() < 0.36 && (0.07..0.07 + 0.86 * long).contains(&u) && line > 2.;
+            match kind {
+                0 => {
+                    let bar = (u * 11.).floor();
+                    let high = 0.25 + 0.55 * ((bar * 0.9 + id as f32).sin() * 0.5 + 0.5);
+                    if (1. ..10.).contains(&bar) && (u * 11.).fract() < 0.62 && v > 0.92 - high * 0.72 && v < 0.92 { a.map(|c| 0.25 + 0.7 * c) } else if (v * 7.).fract() < 0.02 { [0.80, 0.82, 0.86] } else { [0.95, 0.96, 0.98] }
+                }
+                1 => if text { [0.42, 0.45, 0.52] } else { [0.97, 0.97, 0.96] },
+                2 => {
+                    let far = ((u * 7. + id as f32).sin() + (v * 6. - u * 3.).cos()) * 0.5;
+                    if (far * 5.).fract().abs() < 0.10 { [0.98, 0.95, 0.85] } else if far > 0.25 { [0.55, 0.76, 0.93] } else { [0.80, 0.88, 0.76] }
+                }
+                _ => if text && (u * 60.).fract() > 0.12 { let k = tint(line * 0.7); k.map(|c| 0.35 + 0.5 * c) } else { [0.09, 0.10, 0.13] },
+            }
+        };
+        out.extend([c[2], c[1], c[0], 1.].map(|v| (v.clamp(0., 1.) * 255.) as u8));
+    }
+    Pixels { w, h, bgra: Arc::new(out) }
+}
+
+/// Pictures of a screen that nobody has.
+fn screenshots(hub: &mut Hub, cx: &mut App) {
+    let minutes = [0u32, 1, 4, 38, 52, 95, 131, 140, 166, 212, 240, 301, 330, 341, 402, 460, 520];
+    let shot = |(i, ago): (usize, &u32)| {
+        let id = (minutes.len() - i) as u64;
+        let at = 16 * 60 + 29 - ago;
+        let when = [2026, 5, 14, at / 60, at % 60, 7];
+        let size = if id % 5 == 3 { (1240, 900) } else { (1920, 1080) };
+        Shot { id, path: format!("C:\\Users\\Public\\Pictures\\Screenshot 2026-05-14 {:02}-{:02}-07.png", when[3], when[4]).into(), own: id % 6 != 2, at: SystemTime::now() - Duration::from_secs(*ago as u64 * 60), when, size, bytes: 180_000 + id * 61_007 }
+    };
+    hub.shots.all = minutes.iter().enumerate().map(shot).collect();
+    hub.shots.drawn = Some(scene);
+    for id in minutes.len() as u64 - 2..=minutes.len() as u64 {
+        hub.shots.wait(id, &scene(id, 96, 60), 0, cx);
+    }
+}
+
+pub fn fill(hub: &mut Hub, cx: &mut App) {
+    screenshots(hub, cx);
     let badges = [("Cloud backup", [0x5F, 0xB4, 0xFF], 6.), ("Chat", [0x8B, 0x7C, 0xFF], 9.), ("Headset", [0xE9, 0xEC, 0xF2], 4.), ("Mail", [0xF2, 0xB4, 0x5A], 8.), ("Sync", [0x4F, 0xD1, 0xA5], 5.)];
     hub.tray = badges.map(|(tip, rgb, hole)| {
         let p = badge(rgb, hole);

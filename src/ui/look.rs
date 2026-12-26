@@ -9,7 +9,7 @@ use crate::keep::Look;
 use crate::looks::{COUNT, Element as Part, Knob, colour};
 use std::rc::Rc;
 
-const SIZE: (f32, f32) = (800., 612.);
+const SIZE: (f32, f32) = (800., 640.);
 /// From the lower edge of the screen to the editor. The highest bar and a label above it fit
 /// below, so that the editor stays where it is while the bar grows.
 pub const LIFT: f32 = 130.;
@@ -254,6 +254,10 @@ impl Looks {
         match part {
             Part::Load => add(self.switch("Show processor and memory", l.load, |l, on| l.load = on, cx)),
             Part::Programs => add(self.choice("Stand", &["In the middle", "On the left"], l.left as usize, |l, i| l.left = i == 1, cx)),
+            Part::Shot => {
+                add(self.switch("Show the newest screenshot", l.shot, |l, on| l.shot = on, cx));
+                rows.push(note("It stands on the bar for a while after you took it.").into_any_element());
+            }
             Part::Song => add(self.switch("Show the song", l.song, |l, on| l.song = on, cx)),
             Part::Tray => {
                 add(self.switch("Show the arrow that folds them", l.arrow, |l, on| l.arrow = on, cx));

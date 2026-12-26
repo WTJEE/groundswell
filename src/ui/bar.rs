@@ -91,6 +91,8 @@ struct Deck {
     drawn: Instant,
     unfold: Unfold,
     mark: Mark,
+    /// The screenshot that is held down.
+    shot: shots::Hand,
 }
 
 /// Where the movements of an icon stand.
@@ -136,7 +138,7 @@ impl Deck {
         let (wide, least) = room(&screen);
         let look = hub.read(cx).keep.look;
         let unfold = Unfold::new(look.tray);
-        Self { hub, screen, wide, least, look, changing: false, fit: Fit::default(), over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default() }
+        Self { hub, screen, wide, least, look, changing: false, fit: Fit::default(), over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default(), shot: Default::default() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
@@ -334,6 +336,7 @@ impl Deck {
                 })
                 .size(px(side))
                 .into_any_element(),
+                None if crate::app::symbol(&g.id).is_some() => crate::app::tile(crate::app::symbol(&g.id).unwrap_or_default(), side * size).into_any_element(),
                 None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(px(side * 0.5)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
             })
             .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w * unit) / 2.0)).w(px(w * unit)).h(px(2.5 * unit)).rounded_full().bg(colour)))
@@ -451,7 +454,7 @@ impl Render for Deck {
                 .child(words(format!("{:.0} GB", s.memory_used), load_text))
                 .on_click(cx.listener(|this, _, _, cx| {
                     close(&this.hub, cx);
-                    this.hub.read(cx).launch("taskmgr", false);
+                    this.hub.read(cx).launch("groundswell:--tasks", false);
                 })),
         );
 
@@ -544,6 +547,7 @@ impl Render for Deck {
         let battery = s.battery.filter(|_| look.battery).map_or(0., |b| gap + measure(&format!("{:.0}%", b.0 * 100.), look.status_text(), bold));
         let dated = if look.date { gap + measure(&date, look.date_text(), normal) } else { 0. };
         let folder = if arrow.is_some() { inner - 7. } else { 0. };
+        let shot = if look.shot { shots::pill(self.pill().px(px(1.)), &look, self.changing, self.screen.monitor, self.screen.all[0] as f32, self.screen.scale, &self.shot, &self.hub, cx) } else { None };
         let want = Want {
             wide: self.wide - 16.,
             gap: 8.,
@@ -559,7 +563,7 @@ impl Render for Deck {
             title: (measure(&title, look.song_text(), bold).min(look.title()), words_min),
             message: message_text.as_ref().map(|t| (8. + pads + 16. * unit + gap, measure(t, 13.75 * unit, bold).min(220. * unit))),
             small: (if shown > 0. { hub.tray.len() } else { 0 }, each),
-            right: 8. + folder + 2. * pads + 2. * look.status() + gap + battery + dated + measure(&time, look.clock(), bold) + 2.,
+            right: 8. + shot.as_ref().map_or(0., |s| 8. + s.1) + folder + 2. * pads + 2. * look.status() + gap + battery + dated + measure(&time, look.clock(), bold) + 2.,
             middle: !look.left,
         };
         let fit = want.fit();
@@ -644,6 +648,7 @@ impl Render for Deck {
         let (begin, programs) = (self.part(Part::Start, begin, cx), self.part(Part::Programs, programs, cx));
         let load = load.map(|l| self.part(Part::Load, l, cx));
         let song = song.map(|s| self.part(Part::Song, s, cx));
+        let shot = shot.map(|s| self.part(Part::Shot, s.0, cx));
         // Edited, the arrow and its icons are one thing.
         let (arrow, small) = if editing && (arrow.is_some() || small.is_some()) {
             (Some(self.part(Part::Tray, div().h_full().flex().items_center().gap(px(1.)).children(arrow).children(small), cx)), None)
@@ -680,7 +685,7 @@ impl Render for Deck {
             .map(|d| {
                 if look.left { d.child(begin).child(programs).children(load) } else { d.child(side(false).child(begin).children(load)).child(programs) }
             })
-            .child(side(true).children(message).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
+            .child(side(true).children(message).children(shot).children(song).child(self.pill().px(px(3.)).gap(px(1.)).children(arrow).children(small).child(state).child(clock)))
     }
 }
 

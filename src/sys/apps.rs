@@ -283,6 +283,9 @@ pub fn close(h: isize) {
 pub fn open(what: &str, elevated: bool) {
     let what = what.to_string();
     thread("open", move || {
+        if crate::app::start(&what) {
+            return;
+        }
         com_shell();
         let (what, verb) = (wide(&what), wide(if elevated { "runas" } else { "open" }));
         unsafe { ShellExecuteW(None, verb.ptr(), what.ptr(), None, None, SW_SHOWNORMAL) };

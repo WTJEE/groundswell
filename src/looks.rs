@@ -15,6 +15,7 @@ pub enum Knob {
     LoadText,
     Icons,
     Space,
+    Shot,
     Cover,
     Song,
     Title,
@@ -44,7 +45,7 @@ pub struct About {
     pub points: bool,
 }
 
-pub const COUNT: usize = 22;
+pub const COUNT: usize = 23;
 
 const fn part(key: &'static str, name: &'static str, least: f32, most: f32) -> About {
     About { key, name, least, most, step: 5., normal: 100., points: false }
@@ -63,6 +64,7 @@ static ABOUT: [About; COUNT] = [
     part("load_text", "Text", 60., 170.),
     part("icons", "Icons", 50., 150.),
     part("space", "Space between", 25., 350.),
+    part("shot", "Size", 50., 120.),
     part("cover", "Picture", 50., 120.),
     part("song", "Text", 60., 170.),
     part("title", "Longest title", 40., 400.),
@@ -77,7 +79,7 @@ static ABOUT: [About; COUNT] = [
     part("menu", "Contents", 75., 200.),
     part("day", "Size", 75., 200.),
     part("quick", "Size", 75., 200.),
-    part("text", "Size", 80., 115.),
+    part("text", "Size", 80., 112.),
 ];
 
 impl Knob {
@@ -103,6 +105,7 @@ pub enum Element {
     Start,
     Load,
     Programs,
+    Shot,
     Song,
     Tray,
     Status,
@@ -116,7 +119,7 @@ pub enum Element {
 }
 
 impl Element {
-    pub const BAR: [Self; 10] = [Self::Bar, Self::Start, Self::Load, Self::Programs, Self::Song, Self::Tray, Self::Status, Self::Clock, Self::Waves, Self::Colour];
+    pub const BAR: [Self; 11] = [Self::Bar, Self::Start, Self::Load, Self::Programs, Self::Shot, Self::Song, Self::Tray, Self::Status, Self::Clock, Self::Waves, Self::Colour];
     pub const PANELS: [Self; 4] = [Self::Menu, Self::Day, Self::Quick, Self::Text];
 
     /// Name, symbol, and its sizes. The first one follows the wheel.
@@ -126,6 +129,7 @@ impl Element {
             Self::Start => ("Start button", "wave", &[Knob::Start]),
             Self::Load => ("Processor and memory", "chip", &[Knob::Load, Knob::LoadText]),
             Self::Programs => ("Programs", "windows", &[Knob::Icons, Knob::Space]),
+            Self::Shot => ("Screenshot", "screenshot", &[Knob::Shot]),
             Self::Song => ("Song", "songs", &[Knob::Song, Knob::Cover, Knob::Title]),
             Self::Tray => ("Background icons", "dots", &[Knob::Tray]),
             Self::Status => ("Network and volume", "wifi", &[Knob::Status]),
@@ -156,6 +160,8 @@ pub struct Look {
     pub left: bool,
     /// Processor and memory.
     pub load: bool,
+    /// The newest picture of the screen.
+    pub shot: bool,
     pub song: bool,
     pub date: bool,
     pub seconds: bool,
@@ -171,7 +177,7 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Self { size: std::array::from_fn(|i| ABOUT[i].normal), waves: 2, left: false, load: true, song: true, date: true, seconds: false, battery: true, arrow: true, tray: false, colour: BLUE }
+        Self { size: std::array::from_fn(|i| ABOUT[i].normal), waves: 2, left: false, load: true, shot: true, song: true, date: true, seconds: false, battery: true, arrow: true, tray: false, colour: BLUE }
     }
 }
 
@@ -249,9 +255,18 @@ impl Look {
         self.words(Knob::LoadText)
     }
 
-    pub fn cover(&self) -> f32 {
+    fn picture(&self, k: Knob) -> f32 {
         let inner = self.inner();
-        ((inner - 10. * self.unit()) * self.k(Knob::Cover)).min(inner - 6.).round()
+        ((inner - 10. * self.unit()) * self.k(k)).min(inner - 6.).round()
+    }
+
+    pub fn cover(&self) -> f32 {
+        self.picture(Knob::Cover)
+    }
+
+    /// Height of the newest screenshot.
+    pub fn shot(&self) -> f32 {
+        self.picture(Knob::Shot)
     }
 
     pub fn song_text(&self) -> f32 {
@@ -321,6 +336,7 @@ impl Look {
         match e {
             Element::Load => to.load = normal.load,
             Element::Programs => to.left = normal.left,
+            Element::Shot => to.shot = normal.shot,
             Element::Song => to.song = normal.song,
             Element::Tray => to.arrow = normal.arrow,
             Element::Status => to.battery = normal.battery,
@@ -389,6 +405,7 @@ impl From<Value> for Look {
         let flag = |to: &mut bool, key: &str| *to = m.get(key).and_then(Value::as_bool).unwrap_or(*to);
         flag(&mut l.left, "left");
         flag(&mut l.load, "load");
+        flag(&mut l.shot, "shot");
         flag(&mut l.song, "song");
         flag(&mut l.date, "date");
         flag(&mut l.seconds, "seconds");
@@ -405,7 +422,7 @@ impl From<Look> for Value {
     fn from(l: Look) -> Self {
         let size: Map<_, _> = ABOUT.iter().zip(l.size).map(|(a, v)| (a.key.to_string(), json!(v as i64))).collect();
         json!({
-            "size": size, "waves": l.waves, "left": l.left, "load": l.load, "song": l.song, "date": l.date, "seconds": l.seconds,
+            "size": size, "waves": l.waves, "left": l.left, "load": l.load, "shot": l.shot, "song": l.song, "date": l.date, "seconds": l.seconds,
             "battery": l.battery, "arrow": l.arrow, "tray": l.tray, "colour": format!("#{:06X}", l.colour),
         })
     }
