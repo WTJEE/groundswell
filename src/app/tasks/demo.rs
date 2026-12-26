@@ -7,7 +7,7 @@ use crate::sys::load::{Disk, Load};
 /// Name, file, processes, whether it has a window, processor in thousandths, megabytes,
 /// kilobytes a second, graphics in thousandths.
 const ALL: [(&str, &str, u32, bool, u32, u64, u32, u32); 22] = [
-    ("Photos", r"C:\Windows\System32\mspaint.exe", 4, true, 62, 412, 1800, 84),
+    ("Photos", r"C:\Windows\System32\PhotoScreensaver.scr", 4, true, 62, 412, 1800, 84),
     ("Notepad", r"C:\Windows\System32\notepad.exe", 1, true, 1, 48, 0, 0),
     ("Calculator", r"C:\Windows\System32\calc.exe", 1, true, 0, 36, 0, 0),
     ("Terminal", r"C:\Windows\System32\cmd.exe", 5, true, 24, 186, 640, 6),

@@ -47,6 +47,10 @@ fn work<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -
     told
 }
 
+fn files(n: u64) -> String {
+    if n == 1 { "1 file".into() } else { format!("{} files", count(n)) }
+}
+
 /// How often numbers change while something is going on.
 const BEAT: Duration = Duration::from_millis(160);
 
@@ -75,7 +79,11 @@ impl Clean {
         if self.demo {
             return;
         }
-        let drives = work("drives", sys::space::drives);
+        let drives = work("drives", || match sys::safe::only() {
+            // A test knows no other place than its own folder.
+            Some(only) => vec![Drive { root: only.to_string_lossy().to_string(), name: "Test folder".into(), total: 100 << 20, free: 30 << 20 }],
+            None => sys::space::drives(),
+        });
         cx.spawn(async move |this, cx| {
             let Ok(drives) = drives.recv().await else { return };
             _ = this.update(cx, |this, cx| {
@@ -192,7 +200,7 @@ impl Clean {
                 question("trash", "Empty the Recycle Bin?", body, vec![cancel, yes.into_any_element()]).into_any_element()
             }
             Ask::One(t) => {
-                let what = if t.files == 1 { bytes(t.size) } else { format!("{} in {} files", bytes(t.size), count(t.files as u64)) };
+                let what = if t.files == 1 { bytes(t.size) } else { format!("{} in {}", bytes(t.size), files(t.files as u64)) };
                 let place = div().text_size(pt(12.)).text_color(ink(SOFT)).child(t.path.to_string_lossy().to_string()).into_any_element();
                 let body = vec![place, text(format!("{what}. You can bring it back from there. The space is only free once the Recycle Bin is emptied."))];
                 let yes = danger("yes", format!("Move {} to the bin", bytes(t.size))).on_click(cx.listener(|this, _, _, cx| this.recycle(cx)));
@@ -213,7 +221,7 @@ impl Render for Clean {
             .flex_col()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(div().flex_none().px(px(PAD)).pt(px(4.)).pb(px(14.)).flex().items_center().justify_between().child(tabs("page", &PAGES, self.page, cx, Self::show)))
+            .child(div().flex_none().px(px(PAD)).pt(px(4.)).pb(px(14.)).flex().child(tabs("page", &PAGES, self.page, cx, Self::show)))
             .child(body)
             .children(ask)
     }

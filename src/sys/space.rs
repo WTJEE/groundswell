@@ -116,9 +116,9 @@ pub fn scan(root: &Path, stop: &AtomicBool, mut tell: impl FnMut(Way) + Send) ->
     let mut seen: HashSet<u64> = HashSet::new();
     let mut big: BinaryHeap<Reverse<(u64, u32, String)>> = BinaryHeap::new();
     let mut floor = TWICE;
-    // A few cores are left for whoever is using the computer.
+    // A few cores are left for whoever is using the computer, and the rest whenever they are wanted.
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads((cores * 3 / 4).max(2)).thread_name(|i| format!("space {i}")).build() else { return t };
+    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads((cores * 3 / 4).max(2)).thread_name(|i| format!("space {i}")).start_handler(|_| step_back()).build() else { return t };
     let mut next = 0;
     pool.install(|| {
         // Outwards from the root, some thousand folders at a time.
@@ -330,6 +330,12 @@ pub fn drives() -> Vec<Drive> {
 }
 
 pub type Stop = Arc<AtomicBool>;
+
+/// Lets everything else on the computer go first.
+fn step_back() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
 
 #[cfg(test)]
 mod tests {

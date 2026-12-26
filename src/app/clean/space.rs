@@ -145,9 +145,9 @@ impl Clean {
         self.space.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
         let Some(path) = self.space.tree.as_ref().map(|t| t.path(folder)).filter(|_| !self.demo) else { return };
-        let (turn, files) = (self.space.turn, work("files", move || space::files(&path)));
+        let (turn, read) = (self.space.turn, work("files", move || space::files(&path)));
         cx.spawn(async move |this, cx| {
-            let Ok(files) = files.recv().await else { return };
+            let Ok(files) = read.recv().await else { return };
             _ = this.update(cx, |this, cx| {
                 if (this.space.turn, this.space.at) == (turn, folder) {
                     this.list_items(files);
@@ -316,7 +316,7 @@ impl Clean {
             .flex()
             .flex_col()
             .child(div().flex_1().min_h_0().overflow_hidden().px(px(PAD + 12.)).flex().flex_col().children(rows))
-            .child(Self::foot().child(div().flex_1().min_w_0().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("{} in {} files", bytes(w.size), count(w.files)))).child(note(format!("Reading {root}. Nothing is changed.")).truncate())).child(stop))
+            .child(Self::foot().child(div().flex_1().min_w_0().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(format!("{} in {}", bytes(w.size), files(w.files)))).child(note(format!("Reading {root}. Nothing is changed.")).truncate())).child(stop))
     }
 
     /// Where the list is, and the way back.
@@ -338,11 +338,11 @@ impl Clean {
                 out.push(note("…").into_any_element());
                 out.push(icon("right", 12., ink(FAINT)).into_any_element());
             }
-            let step = div().id(("step", i as usize)).h(px(28.)).px(px(7.)).flex().items_center().max_w(px(220.)).rounded(px(8.)).child(div().truncate().child(t.name(i)));
+            let step = div().id(("step", i as usize)).h(px(28.)).px(px(7.)).flex().items_center().max_w(px(if n == 0 { 420. } else { 220. })).rounded(px(8.)).child(div().truncate().child(t.name(i)));
             out.push(if n == last { step.font_weight(FontWeight::SEMIBOLD).into_any_element() } else { step.text_color(ink(SOFT)).cursor_pointer().hover(|s| s.bg(ink(0.07))).on_click(cx.listener(move |this, _, _, cx| this.enter(i, cx))).into_any_element() });
         }
         let at = self.space.at;
-        div().flex_none().px(px(PAD + 5.)).flex().items_center().gap(px(2.)).children(out).child(div().flex_1()).child(note(format!("{} in {} files", bytes(t.size(at)), count(t.files(at) as u64))).flex_none())
+        div().flex_none().px(px(PAD + 5.)).flex().items_center().gap(px(2.)).children(out).child(div().flex_1()).child(note(format!("{} in {}", bytes(t.size(at)), files(t.files(at) as u64))).flex_none())
     }
 
     fn space_row(&self, i: usize, cx: &mut Cx) -> AnyElement {
@@ -355,8 +355,8 @@ impl Clean {
         };
         let about = match &item {
             Item::Folder(f) if t.is_closed(*f) => "Closed to you".into(),
-            Item::Folder(f) => format!("{} files", count(t.files(*f) as u64)),
-            Item::File(f, ..) if s.view == 1 => t.path(*f).to_string_lossy().to_string(),
+            Item::Folder(f) => files(t.files(*f) as u64),
+            Item::File(f, ..) if s.view == 1 => t.trail(*f).iter().skip(1).map(|i| t.name(*i)).collect::<Vec<_>>().join("\\"),
             _ => String::new(),
         };
         let on = s.picked == Some(i);
@@ -415,7 +415,8 @@ impl Clean {
             _ if s.moving => note("Moving to the Recycle Bin").into_any_element(),
             Some((text, bad)) => note(text.clone()).text_color(if *bad { ember() } else { blue() }).into_any_element(),
             None => {
-                let mut says = format!("{} files, read in {:.1} s", count(t.files(0) as u64), t.time.as_secs_f32());
+                let time = t.time.as_secs_f32();
+                let mut says = format!("{}, read in {}", files(t.files(0) as u64), if time < 1. { "under a second".into() } else { format!("{time:.1} s") });
                 // On a whole drive it is known how much there should be.
                 let used = self.drives.iter().find(|d| std::path::Path::new(&d.root) == t.root).map(|d| d.total - d.free);
                 let unseen = used.unwrap_or(0).saturating_sub(t.size(0));

@@ -59,7 +59,7 @@ fn notes(done: &Done) -> Vec<String> {
         let all: u64 = s.values().sum();
         if all > 0 {
             let why: Vec<String> = s.iter().map(|(w, n)| format!("{} {}", count(*n), if *n == 1 { w.text().replace("need ", "needs ").replace("lead ", "leads ").replace("lie ", "lies ").replace("are ", "is ").replace("have ", "has ") } else { w.text() })).collect();
-            out.push(format!("{} {} stayed: {}.", count(all), if all == 1 { "file" } else { "files" }, why.join(", ")));
+            out.push(format!("{} stayed: {}.", files(all), why.join(", ")));
         }
     }
     out
@@ -179,7 +179,7 @@ impl Clean {
         }
         let rows = (0..self.sweep.groups.len()).map(|i| self.group(i, cx)).collect::<Vec<_>>();
         let result = self.sweep.result.as_ref().map(|r| {
-            let first = if r.files == 0 { "Nothing was deleted.".into() } else { format!("{} files are gone.", count(r.files)) };
+            let first = if r.files == 0 { "Nothing was deleted.".into() } else { format!("{} gone.", files(r.files)) };
             let lines = [first].into_iter().chain(r.notes.iter().cloned()).map(note).collect::<Vec<_>>();
             div()
                 .flex_none()
@@ -311,7 +311,7 @@ impl Clean {
                     State::Denied => "Needs an administrator".into(),
                     _ if c.size() == 0 && c.used() == 0 => "Nothing".into(),
                     _ if c.used() > 0 => format!("{}, and {} in use", bytes(c.size()), bytes(c.used())),
-                    _ => format!("{} in {} files", bytes(c.size()), count(c.files())),
+                    _ => format!("{} in {}", bytes(c.size()), files(c.files())),
                 };
                 div().flex().justify_between().gap(px(12.)).child(note(if g.parts.len() > 1 { p.name.clone() } else { "In all".into() }).truncate()).child(note(says).flex_none().text_color(ink(FAINT)))
             });

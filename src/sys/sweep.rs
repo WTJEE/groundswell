@@ -99,8 +99,8 @@ pub fn groups() -> Vec<Group> {
     let whole = How { whole: true, ..EACH };
     let g = |id, name, symbol, ticked, about, after, parts| Group { id, name, about, after, symbol, ticked, kind: Kind::Files, parts };
     let mut all = vec![
-        g("temp", "Temporary files", "clock", true, "Left behind by programs and installers. Only what nobody has touched for a day.", "Nobody will miss it.", vec![part("Temporary files", vec![temp()], How { old: true, ..whole }, None)]),
-        g("windows-temp", "Temporary files of Windows", "windows", true, "The same, from Windows and its services.", "Nobody will miss it.", vec![part("Temporary files of Windows", at(&windows, "Temp"), How { old: true, ..whole }, None)]),
+        g("temp", "Temporary files", "clock", true, "Left behind by programs and installers. Only what nobody has touched for a day.", "Programs make new ones when they need them.", vec![part("Temporary files", vec![temp()], How { old: true, ..whole }, None)]),
+        g("windows-temp", "Temporary files of Windows", "windows", true, "The same, from Windows and its services.", "Programs make new ones when they need them.", vec![part("Temporary files of Windows", at(&windows, "Temp"), How { old: true, ..whole }, None)]),
         g("reports", "Crash reports", "file", true, "Written when a program crashed, for whoever made it.", "Only needed if you are still looking into a crash.", vec![part("Memory of crashed programs", at(&local, "CrashDumps"), EACH, None), part("Your error reports", reports(&local), EACH, None), part("Error reports of this computer", reports(&data), EACH, None)]),
         g("thumbs", "Previews and icons", "photo", true, "Small pictures of your files, kept by File Explorer.", "They are drawn again when you open a folder.", vec![part("Previews and icons", at(&local, r"Microsoft\Windows\Explorer"), How { names: &["thumbcache_", "iconcache_"], ..EACH }, None)]),
         g("browsers", "Browser caches", "globe", true, "Copies of pages and pictures. Never cookies, history or passwords.", "Pages load a little slower the first time.", browsers),
