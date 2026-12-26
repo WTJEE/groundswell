@@ -28,6 +28,12 @@ static AWAY: AtomicBool = AtomicBool::new(false);
 /// screen, takes no keys and leaves the taskbar alone.
 pub static TRIAL: AtomicBool = AtomicBool::new(false);
 
+/// A trial shows what is really there, but nothing that is clicked in it may do anything to
+/// the computer: start programs, move their windows, change settings or music, or end Windows.
+pub fn looking_only() -> bool {
+    TRIAL.load(SeqCst)
+}
+
 /// How high the bar should be, in points.
 pub static HIGH: AtomicU32 = AtomicU32::new(48);
 
@@ -354,6 +360,7 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
             }
             match order {
                 Do::Look => {}
+                _ if looking_only() => {}
                 Do::Dark(on) => set_dark(on),
                 Do::Mode(m) => _ = unsafe { PowerSetActiveOverlayScheme(match m { Mode::Saving => SAVING, Mode::Balanced => GUID::zeroed(), Mode::Fast => FAST }) },
                 Do::Wifi(on) => radio(RadioKind::WiFi, on),
@@ -424,6 +431,9 @@ pub fn starts_with_windows() -> bool {
 }
 
 pub fn start_with_windows(on: bool) {
+    if looking_only() {
+        return;
+    }
     unsafe {
         if !on {
             _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).ptr(), w!("Groundswell"));
@@ -499,6 +509,9 @@ fn set_light(v: f32) {
 
 /// Keeps the computer and its screens from falling asleep. Must be called on a thread that stays.
 pub fn stay_awake(on: bool) {
+    if looking_only() {
+        return;
+    }
     unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS }) };
 }
 
@@ -512,6 +525,9 @@ pub enum Leave {
 }
 
 pub fn leave(how: Leave) {
+    if looking_only() {
+        return;
+    }
     const NO_WINDOW: u32 = 0x0800_0000;
     let run = |args: &[&str]| _ = std::process::Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).spawn();
     match how {

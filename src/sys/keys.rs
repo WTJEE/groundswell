@@ -23,6 +23,9 @@ fn stroke(key: VIRTUAL_KEY, up: bool) -> INPUT {
 
 /// Presses the Windows key together with another one.
 pub fn with_win(key: u8) {
+    if super::desk::looking_only() {
+        return;
+    }
     let key = VIRTUAL_KEY(key as u16);
     unsafe { SendInput(&[stroke(VK_LWIN, false), stroke(key, false), stroke(key, true), stroke(VK_LWIN, true)], size_of::<INPUT>() as i32) };
 }

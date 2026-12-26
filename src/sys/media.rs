@@ -128,11 +128,12 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
                 Ok(o) => {
                     if let Some(s) = &s {
                         _ = match o {
+                            Do::Look => Ok(true),
+                            _ if super::desk::looking_only() => Ok(true),
                             Do::Toggle => s.TryTogglePlayPauseAsync().and_then(|r| r.join()),
                             Do::Next => s.TrySkipNextAsync().and_then(|r| r.join()),
                             Do::Back => s.TrySkipPreviousAsync().and_then(|r| r.join()),
                             Do::Seek(t) => s.TryChangePlaybackPositionAsync((t * 1e7) as i64).and_then(|r| r.join()),
-                            Do::Look => Ok(true),
                         };
                     }
                     std::thread::sleep(Duration::from_millis(120));

@@ -700,6 +700,9 @@ impl Hub {
     }
 
     pub fn copy(&mut self, text: &str, cx: &mut Context<Self>) {
+        if desk::looking_only() {
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
         self.say("copy", "Copied", cx);
     }

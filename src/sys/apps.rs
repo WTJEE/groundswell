@@ -256,6 +256,9 @@ fn hwnd(h: isize) -> HWND {
 
 /// Brings a window to the front.
 pub fn show(h: isize) {
+    if super::desk::looking_only() {
+        return;
+    }
     unsafe {
         let h = hwnd(h);
         if IsIconic(h).as_bool() {
@@ -271,16 +274,25 @@ pub fn show(h: isize) {
 }
 
 pub fn minimize(h: isize) {
+    if super::desk::looking_only() {
+        return;
+    }
     unsafe { _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE) };
 }
 
 /// Asks a window to close, as its own close button does.
 pub fn close(h: isize) {
+    if super::desk::looking_only() {
+        return;
+    }
     unsafe { _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
 /// Opens a program, a file or a page without making anyone wait.
 pub fn open(what: &str, elevated: bool) {
+    if super::desk::looking_only() {
+        return;
+    }
     let what = what.to_string();
     thread("open", move || {
         if crate::app::start(&what) {

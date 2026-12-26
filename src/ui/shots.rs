@@ -390,6 +390,9 @@ impl Album {
     }
 
     fn send(&self, what: Do, cx: &App) {
+        if crate::sys::desk::looking_only() {
+            return;
+        }
         self.hub.read(cx).shots.ask.send(what);
     }
 

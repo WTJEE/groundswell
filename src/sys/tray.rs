@@ -340,7 +340,7 @@ pub enum Press {
 
 /// Tells a program that its icon was clicked, the way Windows does.
 pub fn press(t: Target, how: Press) {
-    if t.hwnd == 0 {
+    if t.hwnd == 0 || super::desk::looking_only() {
         return;
     }
     const SELECT: u32 = WM_USER;

@@ -54,7 +54,7 @@ They are in the menu of the bar and in the search. Each runs on its own and cost
 
 ![Files](docs/files.png)
 
-@@FILES@@
+A quick file explorer: tabs, list and grid with previews, a search through everything below a folder, and a look inside with the space bar. The first files of a folder with 100,000 of them are there as soon as the window is. Rename, move and delete can be undone, and deleting goes to the Recycle Bin unless you ask for more.
 
 **Tasks**
 

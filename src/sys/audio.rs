@@ -114,7 +114,7 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
             {
                 order = Some(next);
             }
-            match (order, &out) {
+            match (order.filter(|_| !super::desk::looking_only()), &out) {
                 (Some(Do::Volume(v)), Some(o)) => {
                     _ = o.volume.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
                     if v > 0.0 {
