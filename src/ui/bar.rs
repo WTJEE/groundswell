@@ -635,6 +635,8 @@ impl Render for Deck {
         }
 
         self.fit = fit;
+        // The bar as a whole, chosen or under the pointer.
+        let frame = editing.then(|| self.hub.read(cx)).and_then(|h| if h.picked == Part::Bar { Some(blue().opacity(0.8)) } else if h.pointed == Some(Part::Bar) { Some(ink(0.4)) } else { None });
         // Many programs move closer together before any of them disappears.
         let wide = fit.icon + fit.space;
         let full = want.edge + groups.len() as f32 * (wide + want.seam) - want.seam;
@@ -671,6 +673,8 @@ impl Render for Deck {
                 }
                 close(&this.hub, cx);
             }))
+            .when(editing, |d| d.on_hover(cx.listener(|this, on: &bool, _, cx| this.hub.update(cx, |h, cx| h.point(Part::Bar, *on, cx)))).cursor_pointer())
+            .children(frame.map(|line| div().absolute().top_0().bottom_0().left_0().right_0().border_2().rounded(px(look.corner(inner).min(14.))).border_color(line)))
             .when(editing, |d| d.on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| this.wheel(Knob::Bar, e, cx))))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| this.toggle(Panel::Menu(None), e.position.x, cx)))
             .map(|d| {

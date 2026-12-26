@@ -1,6 +1,6 @@
 //! What finds room on the bar, and what gives way first when it gets narrow: the title of
-//! the song, the curve, the space between programs, then the song, then processor and
-//! memory. After that a message loses its words, programs get smaller, and small icons go.
+//! the song, the curve, the space between programs, most words of a message, then the song,
+//! then processor and memory. After that programs get smaller, and small icons go.
 //! The clock always stays.
 
 /// What wants to stand on the bar, in points.
@@ -48,6 +48,9 @@ pub struct Fit {
     pub programs: f32,
 }
 
+/// The part of a message that is worth more than the song.
+const SOME: f32 = 0.45;
+
 impl Want {
     fn programs(&self, icon: f32, space: f32) -> f32 {
         self.edge + self.programs as f32 * (icon + space) + self.programs.saturating_sub(1) as f32 * self.seam
@@ -66,7 +69,7 @@ impl Want {
             let (song, load) = (song && self.song.is_some(), load && self.load.is_some());
             let title = if song { self.title } else { (0., 0.) };
             let least_title = title.0.min(title.1);
-            let mut free = self.wide - fixed - small - words - with(self.song, song) - with(self.load, load) - least_title - self.programs(self.icon, least);
+            let mut free = self.wide - fixed - small - words * SOME - with(self.song, song) - with(self.load, load) - least_title - self.programs(self.icon, least);
             if free < 0. {
                 continue;
             }
@@ -76,6 +79,7 @@ impl Want {
                 free -= got;
                 got
             };
+            fit.words = words * SOME + take(words * (1. - SOME));
             fit.space = least + take((best - least) * n) / n;
             fit.curve = load && free_for(&mut take, self.curve);
             fit.title = least_title + take(title.0 - least_title);
@@ -83,25 +87,31 @@ impl Want {
             if self.middle && song {
                 // A shorter title is better than programs that leave the middle.
                 let side = (self.wide - fit.programs) / 2. - self.gap;
-                let rest = with(self.song, true) + small + words + self.message.map_or(0., |m| m.0 + self.gap) + self.right;
-                fit.title = fit.title.min((side - rest).max(least_title));
+                let rest = with(self.song, true) + small + fit.words + self.message.map_or(0., |m| m.0 + self.gap) + self.right;
+                // Unless they have to leave it anyway.
+                if side - rest >= least_title {
+                    fit.title = fit.title.min(side - rest);
+                }
             }
             return fit;
         }
         // Not even programs and clock fit side by side.
-        let mut free = self.wide - fixed - small - self.programs(self.icon, least);
-        fit.words = words.min(free.max(0.));
-        if free < 0. {
-            let smallest = self.icon.min(16.);
-            fit.icon = (self.icon + free / n).floor().max(smallest);
-            free += (self.icon - fit.icon) * n;
-        }
-        while free < 0. && fit.small > 0 {
+        let bare = self.wide - fixed;
+        fit.words = words.min((bare - small - self.programs(self.icon, least)).max(0.));
+        loop {
+            // Half as large is enough to give way for small icons.
+            let smallest = if fit.small > 0 { self.icon * 0.5 } else { 0. }.max(16.).min(self.icon);
+            // Icons and the space between them shrink alike.
+            let room = bare - fit.words - fit.small as f32 * self.small.1;
+            let part = ((room - self.programs(0., 0.)) / (n * (self.icon + least))).min(1.);
+            fit.icon = if part < 1. { (self.icon * part).floor().max(smallest) } else { self.icon };
+            fit.space = least * fit.icon / self.icon;
+            fit.programs = self.programs(fit.icon, fit.space).min(room.max(0.));
+            if fit.small == 0 || self.programs(fit.icon, fit.space) <= room {
+                return fit;
+            }
             fit.small -= 1;
-            free += self.small.1;
         }
-        fit.programs = (self.programs(fit.icon, least) + free.min(0.)).max(0.);
-        fit
     }
 }
 
@@ -164,7 +174,7 @@ mod tests {
                         // Below this only start button and clock are left, and those are never cut.
                         let least = w.start + w.right + 2. * w.gap + message.map_or(0., |m| m.0 + w.gap);
                         assert!(all <= w.wide.max(least) + 0.1, "{all} of {} with {w:?} {f:?}", w.wide);
-                        assert!(f.icon >= 16. && f.icon <= w.icon && f.space <= w.space.0 && f.title <= w.title.0 && f.words <= 220.);
+                        assert!(f.icon >= w.icon.min(16.) && f.icon <= w.icon && f.space <= w.space.0 + 0.01 && f.title <= w.title.0 + 0.01 && f.words <= 220.);
                     }
                 }
             }

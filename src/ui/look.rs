@@ -339,7 +339,7 @@ impl Looks {
             let x = if panel == Panel::Start { 0. } else { 1e6 };
             toggle(&this.hub, panel.clone(), x, o.monitor, cx);
         }));
-        let about = div().flex_1().flex().flex_col().items_start().gap(px(10.)).child(note("This is how much of the screen it takes.")).child(open);
+        let about = div().flex_1().min_w_0().flex().flex_col().items_start().gap(px(10.)).child(note("This is how much of the screen it takes.").w_full()).child(open);
         div().pt(px(6.)).flex().items_center().gap(px(16.)).child(ground.child(div().absolute().left_0().right_0().bottom_0().h(px(high * k)).bg(ink(0.16))).child(shown)).child(about)
     }
 }

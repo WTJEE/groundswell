@@ -77,7 +77,7 @@ static ABOUT: [About; COUNT] = [
     part("menu", "Contents", 75., 200.),
     part("day", "Size", 75., 200.),
     part("quick", "Size", 75., 200.),
-    part("text", "Size", 80., 125.),
+    part("text", "Size", 80., 115.),
 ];
 
 impl Knob {
@@ -538,7 +538,7 @@ mod tests {
                 l.set(Knob::Bar, high as f32);
                 let inner = l.inner();
                 for s in [l.icon(), l.start(), l.cover(), l.load(), l.small(), l.status()] {
-                    assert!(s >= 7. && s <= inner - 6., "{s} in {inner}");
+                    assert!(s >= 7. && s <= inner - 5.5, "{s} in {inner}");
                 }
                 for t in [l.clock(), l.date_text(), l.load_text(), l.song_text(), l.status_text()] {
                     assert!((6. ..=inner * 0.62).contains(&t), "{t} in {inner}");

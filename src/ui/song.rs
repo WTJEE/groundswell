@@ -95,7 +95,7 @@ impl Player {
             .gap(px(9.))
             .text_size(pt(11.))
             .text_color(ink(SOFT))
-            .child(div().w(px(32.)).flex_none().child(short(at)))
+            .child(div().w(px(32.)).flex_none().whitespace_nowrap().child(short(at)))
             .child(
                 div()
                     .id("seek")
@@ -108,7 +108,7 @@ impl Player {
                     .child(div().absolute().left(relative(part)).ml(px(-5.)).top(px(3.)).size(px(10.)).rounded_full().bg(white()))
                     .child(grip(&self.held, &cx.entity(), Self::drag)),
             )
-            .child(div().w(px(32.)).flex_none().text_right().child(short(length)));
+            .child(div().w(px(32.)).flex_none().whitespace_nowrap().text_right().child(short(length)));
         Some(
             div()
                 .h(px(side))
