@@ -1,0 +1,370 @@
+//! The desktop itself: the Windows taskbar, the screens, and the switches in quick settings.
+
+use super::{Event, Tx, com, thread, wide};
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc;
+use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Win32::Devices::Display::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Power::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+/// Whether the Windows taskbar should be out of sight.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
+/// For trials with the real programs and numbers: the bar stands far outside of every
+/// screen, takes no keys and leaves the taskbar alone.
+pub static TRIAL: AtomicBool = AtomicBool::new(false);
+
+/// The taskbars of Windows, the main one first.
+fn taskbars() -> Vec<HWND> {
+    let mut out = vec![];
+    unsafe {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut last = None;
+            while let Ok(h) = FindWindowExW(None, last, class, None) {
+                out.push(h);
+                last = Some(h);
+            }
+        }
+    }
+    out
+}
+
+/// Takes the Windows taskbar off the screen or puts it back. Nothing is changed in its
+/// settings, and the room it reserves stays reserved, so no window moves.
+pub fn taskbar(visible: bool) {
+    if TRIAL.load(SeqCst) {
+        return;
+    }
+    AWAY.store(!visible, SeqCst);
+    for h in taskbars() {
+        unsafe { _ = ShowWindowAsync(h, if visible { SW_SHOWNA } else { SW_HIDE }) };
+    }
+}
+
+/// Hides a taskbar that came back without telling anyone.
+pub fn keep_away() {
+    for h in taskbars() {
+        if AWAY.load(SeqCst) && unsafe { IsWindowVisible(h) }.as_bool() {
+            unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
+        }
+    }
+}
+
+/// Explorer shows its bar again after a restart and with some of its panels.
+pub fn shown_again(h: HWND) {
+    if AWAY.load(SeqCst) && matches!(super::apps::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        unsafe { _ = ShowWindowAsync(h, SW_HIDE) };
+    }
+}
+
+/// Whether someone still uses the Windows taskbar or something that opened from it.
+pub fn taskbar_in_use() -> bool {
+    unsafe {
+        let mut p = POINT::default();
+        _ = GetCursorPos(&mut p);
+        let near = taskbars().iter().any(|&h| {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top - 8 && p.y < r.bottom
+        });
+        near || matches!(super::apps::class(GetForegroundWindow()).as_str(), "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "#32768" | "ControlCenterWindow")
+    }
+}
+
+/// Watches over the program that hid the taskbar and brings it back should that program
+/// end in any way at all.
+pub fn guard(pid: u32) {
+    unsafe {
+        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(p, INFINITE);
+            _ = CloseHandle(p);
+        }
+    }
+    taskbar(true);
+}
+
+pub fn start_guard() -> std::io::Result<()> {
+    const DETACHED_PROCESS: u32 = 8;
+    std::process::Command::new(std::env::current_exe()?).args(["--guard", &std::process::id().to_string()]).creation_flags(DETACHED_PROCESS).spawn().map(drop)
+}
+
+/// A place for a bar, in pixels of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub monitor: isize,
+    pub scale: f32,
+    /// Left, top, right, bottom of the whole screen.
+    pub all: [i32; 4],
+    /// Where the bar starts.
+    pub top: i32,
+    pub main: bool,
+}
+
+/// The screens, each with the room Windows keeps free at the bottom.
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+        unsafe {
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(m, &mut i).as_bool() {
+                let (mut x, mut y) = (96, 96);
+                _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+                let scale = x as f32 / 96.0;
+                let kept = i.rcMonitor.bottom - i.rcWork.bottom;
+                // A taskbar that hides itself, or stands on another side, keeps nothing free here.
+                let high = if kept as f32 >= 30.0 * scale { kept } else { (44.0 * scale) as i32 };
+                let r = i.rcMonitor;
+                (*(list.0 as *mut Vec<Screen>)).push(Screen { monitor: m.0 as isize, scale, all: [r.left, r.top, r.right, r.bottom], top: r.bottom - high, main: i.dwFlags & 1 == 1 });
+            }
+            true.into()
+        }
+    }
+    if TRIAL.load(SeqCst) {
+        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1040, main: true }];
+    }
+    let mut out: Vec<Screen> = vec![];
+    unsafe { _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };
+    out.sort_by_key(|s| (!s.main, s.all[0]));
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Mode {
+    Saving,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+const SAVING: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
+const FAST: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+#[link(name = "powrprof", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn PowerGetEffectiveOverlayScheme(scheme: *mut GUID) -> u32;
+    fn PowerSetActiveOverlayScheme(scheme: GUID) -> u32;
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub dark: bool,
+    pub mode: Mode,
+    /// Whether it is on, or none if the computer has none.
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
+    /// 0..1, or none if no screen lets itself be asked.
+    pub light: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Do {
+    Look,
+    Dark(bool),
+    Mode(Mode),
+    Wifi(bool),
+    Bluetooth(bool),
+    Light(f32),
+}
+
+/// Quick settings on a thread of their own, for screens and radios take their time.
+pub fn start(tx: Tx) -> mpsc::Sender<Do> {
+    let (send, orders) = mpsc::channel::<Do>();
+    thread("settings", move || {
+        com();
+        let mut told = None;
+        while let Ok(mut order) = orders.recv() {
+            // Of a whole swipe on the slider only the end counts.
+            while let Do::Light(_) = order
+                && let Ok(next) = orders.try_recv()
+            {
+                order = next;
+            }
+            match order {
+                Do::Look => {}
+                Do::Dark(on) => set_dark(on),
+                Do::Mode(m) => _ = unsafe { PowerSetActiveOverlayScheme(match m { Mode::Saving => SAVING, Mode::Balanced => GUID::zeroed(), Mode::Fast => FAST }) },
+                Do::Wifi(on) => radio(RadioKind::WiFi, on),
+                Do::Bluetooth(on) => radio(RadioKind::Bluetooth, on),
+                Do::Light(v) => {
+                    set_light(v);
+                    continue;
+                }
+            }
+            let now = read();
+            if told.as_ref() != Some(&now) {
+                told = Some(now.clone());
+                if tx.send_blocking(Event::Settings(now)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    send
+}
+
+pub fn read() -> Settings {
+    let radios: Vec<Radio> = Radio::GetRadiosAsync().and_then(|r| r.join()).map(|l| l.into_iter().collect()).unwrap_or_default();
+    let on = |kind| radios.iter().filter(|r| r.Kind().is_ok_and(|k| k == kind)).map(|r| r.State().is_ok_and(|s| s == RadioState::On)).reduce(|a, b| a || b);
+    let mut scheme = GUID::zeroed();
+    unsafe { PowerGetEffectiveOverlayScheme(&mut scheme) };
+    Settings {
+        dark: number(PERSONALIZE, "AppsUseLightTheme") == Some(0),
+        mode: if scheme == SAVING { Mode::Saving } else if scheme == FAST { Mode::Fast } else { Mode::Balanced },
+        wifi: on(RadioKind::WiFi),
+        bluetooth: on(RadioKind::Bluetooth),
+        light: light(),
+    }
+}
+
+fn radio(kind: RadioKind, on: bool) {
+    _ = Radio::RequestAccessAsync().and_then(|r| r.join());
+    for r in Radio::GetRadiosAsync().and_then(|r| r.join()).into_iter().flatten() {
+        if r.Kind().is_ok_and(|k| k == kind) {
+            _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|r| r.join());
+        }
+    }
+}
+
+const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+fn number(key: &str, name: &str) -> Option<u32> {
+    let (mut v, mut n) = (0u32, 4u32);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(key).ptr(), wide(name).ptr(), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut c_void), Some(&mut n)).is_ok().then_some(v) }
+}
+
+fn set_dark(on: bool) {
+    let v = u32::from(!on);
+    unsafe {
+        for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+            _ = RegSetKeyValueW(HKEY_CURRENT_USER, wide(PERSONALIZE).ptr(), wide(name).ptr(), REG_DWORD.0, Some(&v as *const _ as *const c_void), 4);
+        }
+        let what = wide("ImmersiveColorSet");
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(what.ptr().0 as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+}
+
+/// Whether Groundswell starts together with Windows.
+pub fn starts_with_windows() -> bool {
+    let mut n = 0;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(RUN).ptr(), w!("Groundswell"), RRF_RT_REG_SZ, None, None, Some(&mut n)).is_ok() }
+}
+
+pub fn start_with_windows(on: bool) {
+    unsafe {
+        if !on {
+            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).ptr(), w!("Groundswell"));
+        } else if let Ok(exe) = std::env::current_exe() {
+            let line: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+            _ = RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN).ptr(), w!("Groundswell"), REG_SZ.0, Some(line.as_ptr() as *const c_void), line.len() as u32 * 2);
+        }
+    }
+}
+
+/// Runs `f` for each screen that can be asked through its cable.
+fn monitors(mut f: impl FnMut(HANDLE)) {
+    for s in screens() {
+        unsafe {
+            let m = HMONITOR(s.monitor as *mut c_void);
+            let mut n = 0;
+            if GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).is_err() || n == 0 {
+                continue;
+            }
+            let mut all = vec![PHYSICAL_MONITOR::default(); n as usize];
+            if GetPhysicalMonitorsFromHMONITOR(m, &mut all).is_ok() {
+                all.iter().for_each(|p| f(p.hPhysicalMonitor));
+                _ = DestroyPhysicalMonitors(&all);
+            }
+        }
+    }
+}
+
+/// The screen of a laptop has a driver instead of a cable.
+fn lcd(code: u32, input: Option<&mut [u8; 3]>, output: &mut [u8]) -> Option<usize> {
+    unsafe {
+        let h = CreateFileW(w!("\\\\.\\LCD"), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let mut n = 0;
+        let (at, len) = input.map_or((None, 0), |i| (Some(i.as_ptr() as *const c_void), 3));
+        let room = (!output.is_empty()).then_some(output.as_mut_ptr() as *mut c_void);
+        let ok = DeviceIoControl(h, code, at, len, room, output.len() as u32, Some(&mut n), None).is_ok();
+        _ = CloseHandle(h);
+        ok.then_some(n as usize)
+    }
+}
+
+const QUERY_LCD: u32 = 0x23_0498;
+const SET_LCD: u32 = 0x23_049C;
+
+fn light() -> Option<f32> {
+    let mut now = [0u8; 3];
+    if lcd(QUERY_LCD, None, &mut now).is_some_and(|n| n >= 3) {
+        return Some(now[if now[0] == 1 { 1 } else { 2 }] as f32 / 100.0);
+    }
+    let mut out = None;
+    monitors(|h| unsafe {
+        let (mut low, mut at, mut high) = (0, 0, 0);
+        if out.is_none() && GetMonitorBrightness(h, &mut low, &mut at, &mut high) != 0 && high > low {
+            out = Some((at - low) as f32 / (high - low) as f32);
+        }
+    });
+    out
+}
+
+fn set_light(v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    let level = (v * 100.0).round() as u8;
+    if lcd(SET_LCD, Some(&mut [3, level, level]), &mut []).is_some() {
+        return;
+    }
+    monitors(|h| unsafe {
+        let (mut low, mut at, mut high) = (0, 0, 0);
+        if GetMonitorBrightness(h, &mut low, &mut at, &mut high) != 0 && high > low {
+            SetMonitorBrightness(h, low + ((high - low) as f32 * v).round() as u32);
+        }
+    });
+}
+
+/// Keeps the computer and its screens from falling asleep. Must be called on a thread that stays.
+pub fn stay_awake(on: bool) {
+    unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS }) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leave {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+}
+
+pub fn leave(how: Leave) {
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let run = |args: &[&str]| _ = std::process::Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).spawn();
+    match how {
+        Leave::Lock => _ = unsafe { LockWorkStation() },
+        Leave::Sleep => thread("sleep", || unsafe { _ = SetSuspendState(false, false, false) }),
+        Leave::SignOut => run(&["/l"]),
+        Leave::Restart => run(&["/r", "/t", "0"]),
+        Leave::ShutDown => run(&["/s", "/t", "0"]),
+    }
+}
+
+/// The short sound for a timer or an appointment.
+pub fn chime() {
+    unsafe { _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
+}
+
+pub fn user() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}

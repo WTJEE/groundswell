@@ -1,0 +1,313 @@
+//! Panels above the bar: where they open, how they look, and when they close.
+
+use super::*;
+use crate::hub::{Hub, Open, Panel};
+use crate::sys::desk;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::c_void;
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Room around a panel for its shadow.
+const MARGIN: f32 = 26.0;
+/// Between a panel and the bar, and between a panel and the edge of the screen.
+const GAP: f32 = 10.0;
+
+pub fn hwnd(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn bare(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, focus: usize) -> LRESULT {
+    match m {
+        WM_MOUSEACTIVATE if focus == 0 => LRESULT(MA_NOACTIVATE as isize),
+        // The whole window is ours to draw on.
+        WM_NCCALCSIZE if w.0 != 0 => LRESULT(0),
+        _ => unsafe { DefSubclassProc(h, m, w, l) },
+    }
+}
+
+/// Takes away the frame Windows gives to every window. Without `focus` the window can be
+/// clicked and leaves the keyboard to the program in use.
+pub fn strip(window: &Window, focus: bool) {
+    let Some(h) = hwnd(window) else { return };
+    unsafe {
+        if !focus {
+            SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_NOACTIVATE.0 as i32);
+        }
+        SetWindowLongW(h, GWL_STYLE, (WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN).0 as i32);
+        _ = SetWindowSubclass(h, Some(bare), 1, focus as usize);
+    }
+}
+
+pub fn options(w: f32, h: f32, focus: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(w), px(h))))),
+        titlebar: None,
+        focus,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        inactive_frame_interval: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some("Groundswell".into()),
+        ..Default::default()
+    }
+}
+
+/// Moves a window to its place in pixels of the screen and shows it.
+pub fn place(h: HWND, x: i32, y: i32, w: i32, high: i32, focus: bool) {
+    unsafe {
+        _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, high, SWP_SHOWWINDOW | SWP_FRAMECHANGED | if focus { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE });
+        if focus {
+            crate::sys::apps::show(h.0 as isize);
+        }
+    }
+}
+
+pub fn view(hub: &Entity<Hub>, panel: &Panel, window: &mut Window, cx: &mut App) -> AnyView {
+    let hub = hub.clone();
+    match panel.clone() {
+        Panel::Start => cx.new(|cx| start::Start::new(hub, window, cx)).into(),
+        Panel::Quick => cx.new(|cx| quick::Quick::new(hub, window, cx)).into(),
+        Panel::Day => cx.new(|cx| day::Day::new(hub, window, cx)).into(),
+        Panel::Menu(target) => cx.new(|cx| menu::Menu::new(hub, target, window, cx)).into(),
+        Panel::Peek(id) => cx.new(|cx| peek::Peek::new(hub, id, window, cx)).into(),
+    }
+}
+
+pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
+    match panel {
+        Panel::Start => start::SIZE,
+        Panel::Quick => quick::SIZE,
+        Panel::Day => day::SIZE,
+        Panel::Menu(target) => menu::size(hub, target),
+        Panel::Peek(id) => peek::size(hub, id),
+    }
+}
+
+/// The ground every panel stands on.
+pub fn frame(id: impl Into<ElementId>, body: AnyView, small: bool) -> impl IntoElement {
+    let round = if small { 14. } else { ROUND };
+    let shadow = |a, y: f32, blur: f32| BoxShadow { color: black().opacity(a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false };
+    div()
+        .size_full()
+        .relative()
+        .rounded(px(round))
+        .overflow_hidden()
+        .bg(ground())
+        .border_1()
+        .border_color(ink(0.10))
+        .shadow(vec![shadow(0.42, 6., 18.), shadow(0.30, 1., 4.)])
+        .font_family("Inter")
+        .text_color(ink(TEXT))
+        .text_size(px(13.))
+        .child(body)
+        .occlude()
+        .with_animation(id, Animation::new(Duration::from_millis(if small { 110 } else { 190 })).with_easing(ease_out_quint()), move |e, t| e.opacity(t).top(px((1.0 - t) * if small { 5. } else { 14. })))
+}
+
+/// The window of a panel.
+struct Sheet {
+    hub: Entity<Hub>,
+    body: AnyView,
+    small: bool,
+    focus: FocusHandle,
+    /// Where it stands now.
+    spot: [i32; 4],
+}
+
+impl Render for Sheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("sheet")
+            .size_full()
+            .p(px(MARGIN))
+            // The window ends where the bar begins.
+            .pb(px(GAP / 2.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    close(&this.hub, cx);
+                }
+            }))
+            // The shadow belongs to whatever is behind it.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
+            .child(frame("arrive", self.body.clone(), self.small))
+    }
+}
+
+/// Closes whatever is open.
+pub fn close(hub: &Entity<Hub>, cx: &mut App) {
+    let hub = hub.clone();
+    cx.defer(move |cx| {
+        let open = hub.update(cx, |h, cx| {
+            cx.notify();
+            h.open.take()
+        });
+        if let Some(w) = open.and_then(|o| o.window) {
+            _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+}
+
+/// Opens a panel around `x`, or closes it if it is open there already.
+pub fn toggle(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
+    let same = hub.read(cx).open.as_ref().is_some_and(|o| o.panel == panel && o.monitor == monitor);
+    close(hub, cx);
+    if !same {
+        let hub = hub.clone();
+        cx.defer(move |cx| open(&hub, panel, x, monitor, cx));
+    }
+}
+
+/// Left, top, width and height of the window for a panel, in pixels of the screen.
+fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
+    let (w, h) = measure(hub, panel);
+    let (w, h) = ((w + 2. * MARGIN) * s.scale, (h + MARGIN + GAP / 2.) * s.scale);
+    let (gap, margin) = (GAP * s.scale, MARGIN * s.scale);
+    let (left, right) = (s.all[0] as f32 + gap - margin, s.all[2] as f32 - gap + margin - w);
+    let top = (s.top as f32 - h).max(s.all[1] as f32);
+    [(x - w / 2.).clamp(left, right.max(left)) as i32, top as i32, w as i32, h as i32]
+}
+
+/// The handle of a new window, or nothing if nobody wants it any more.
+pub fn settle<V: 'static>(window: WindowHandle<V>, wanted: bool, cx: &mut App) -> Option<HWND> {
+    let at = window.update(cx, |_, window, _| hwnd(window).filter(|_| wanted).or_else(|| {
+        window.remove_window();
+        None
+    }));
+    at.ok().flatten()
+}
+
+fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
+    if hub.read(cx).demo {
+        return hub.update(cx, |h, cx| {
+            h.open = Some(Open { panel, monitor, x, window: None });
+            cx.notify();
+        });
+    }
+    let screens = desk::screens();
+    let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
+    let spot = spot(hub.read(cx), &panel, x, s);
+    let small = matches!(panel, Panel::Peek(_) | Panel::Menu(_));
+    let focus = !matches!(panel, Panel::Peek(_)) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
+    let (me, what) = (hub.clone(), panel.clone());
+    hub.update(cx, |hub, cx| {
+        hub.open = Some(Open { panel: panel.clone(), monitor, x, window: None });
+        cx.notify();
+    });
+    let window = cx.open_window(options(spot[2] as f32 / s.scale, spot[3] as f32 / s.scale, focus), move |window, cx| {
+        strip(window, focus);
+        let body = view(&me, &what, window, cx);
+        cx.new(|cx: &mut Context<Sheet>| {
+            let mut was = false;
+            cx.observe_window_activation(window, move |this, window, cx| {
+                // A click anywhere else closes the panel.
+                if window.is_window_active() {
+                    was = true;
+                } else if was {
+                    close(&this.hub, cx);
+                }
+            })
+            .detach();
+            let focus = cx.focus_handle();
+            if window.focused(cx).is_none() {
+                window.focus(&focus, cx);
+            }
+            // The windows in a menu or a preview come and go.
+            cx.observe_in(&me, window, move |this, hub, window, cx| {
+                let now = self::spot(hub.read(cx), &what, x, s);
+                if now != this.spot
+                    && let Some(at) = hwnd(window)
+                {
+                    this.spot = now;
+                    cx.spawn(async move |_, _| place(at, now[0], now[1], now[2], now[3], false)).detach();
+                }
+            })
+            .detach();
+            Sheet { hub: me, body, small, focus, spot }
+        })
+    });
+    let hub = hub.clone();
+    cx.spawn(async move |cx| match window.await {
+        // Moving a window makes GPUI ask for the app again, so that waits until it is free.
+        Ok(window) => if let Some(at) = cx.update(|cx| {
+            // Something else may have been opened in the meantime.
+            let wanted = hub.update(cx, |hub, _| match &mut hub.open {
+                Some(o) if o.panel == panel && o.monitor == monitor && o.window.is_none() => {
+                    o.window = Some(window.into());
+                    true
+                }
+                _ => false,
+            });
+            settle(window, wanted, cx)
+        }) {
+            place(at, spot[0], spot[1], spot[2], spot[3], focus);
+        },
+        Err(e) => {
+            eprintln!("The panel could not be opened: {e}");
+            hub.update(cx, |hub, _| hub.open = None);
+        }
+    })
+    .detach();
+}
+
+/// The Windows key was pressed alone: the menu opens where the pointer is.
+pub fn start_key(hub: &Entity<Hub>, cx: &mut App) {
+    let mut p = POINT::default();
+    unsafe { _ = GetCursorPos(&mut p) };
+    let screens = desk::screens();
+    let on = |s: &&desk::Screen| p.x >= s.all[0] && p.x < s.all[2] && p.y >= s.all[1] && p.y < s.all[3];
+    if let Some(s) = screens.iter().find(on).or(screens.first()) {
+        toggle(hub, Panel::Start, s.all[0] as f32, s.monitor, cx);
+    }
+}
+
+/// Whether the pointer is over the window of the open panel.
+pub fn pointer_inside(hub: &Entity<Hub>, cx: &mut App) -> bool {
+    let Some(w) = hub.read(cx).open.as_ref().and_then(|o| o.window) else { return false };
+    w.update(cx, |_, window, _| unsafe {
+        let (mut p, mut r) = (POINT::default(), Default::default());
+        let Some(h) = hwnd(window) else { return false };
+        _ = GetCursorPos(&mut p);
+        // The way from the bar to the panel counts, too.
+        GetWindowRect(h, &mut r).is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    })
+    .unwrap_or(false)
+}
+
+/// Brings the Windows taskbar back for as long as someone uses it.
+pub fn reveal(hub: &Entity<Hub>, cx: &mut App) {
+    close(hub, cx);
+    let hub = hub.clone();
+    if hub.read(cx).demo {
+        return;
+    }
+    let set = |hub: &Entity<Hub>, on: bool, cx: &mut App| {
+        hub.update(cx, |h, cx| {
+            h.revealed = on;
+            cx.notify();
+        });
+        desk::taskbar(on);
+    };
+    set(&hub, true, cx);
+    cx.spawn(async move |cx| {
+        let mut idle = 0;
+        // Four seconds to get there, then until the pointer has been away for two.
+        cx.background_executor().timer(Duration::from_secs(4)).await;
+        while idle < 8 {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            idle = if desk::taskbar_in_use() { 0 } else { idle + 1 };
+        }
+        cx.update(|cx| set(&hub, false, cx));
+    })
+    .detach();
+}

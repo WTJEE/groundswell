@@ -1,0 +1,130 @@
+//! The Windows key, shortcuts sent to Windows, and picking a colour from the screen.
+
+use super::{Event, Tx, thread};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Marks keys that Groundswell sent itself.
+pub const OWN: usize = 0x6E5_3E11;
+
+/// Whether the Windows key alone opens the menu of Groundswell.
+pub static WIN_KEY: AtomicBool = AtomicBool::new(true);
+static TELL: OnceLock<Tx> = OnceLock::new();
+static DOWN: AtomicBool = AtomicBool::new(false);
+static MORE: AtomicBool = AtomicBool::new(false);
+
+fn stroke(key: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: OWN, ..Default::default() } } }
+}
+
+/// Presses the Windows key together with another one.
+pub fn with_win(key: u8) {
+    let key = VIRTUAL_KEY(key as u16);
+    unsafe { SendInput(&[stroke(VK_LWIN, false), stroke(key, false), stroke(key, true), stroke(VK_LWIN, true)], size_of::<INPUT>() as i32) };
+}
+
+unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+        if code >= 0 && k.dwExtraInfo != OWN && WIN_KEY.load(Relaxed) {
+            let win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
+            let up = matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            match (win, up) {
+                (true, false) => {
+                    if !DOWN.swap(true, Relaxed) {
+                        MORE.store(false, Relaxed);
+                    }
+                }
+                (false, false) => MORE.store(true, Relaxed),
+                (true, true) => {
+                    let alone = DOWN.swap(false, Relaxed) && !MORE.load(Relaxed);
+                    let click = [VK_LBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0);
+                    if alone && !click {
+                        // With another key in between, Windows leaves its own menu closed.
+                        let mask = VIRTUAL_KEY(0xE8);
+                        let win = VIRTUAL_KEY(k.vkCode as u16);
+                        SendInput(&[stroke(mask, false), stroke(mask, true), stroke(win, true)], size_of::<INPUT>() as i32);
+                        if let Some(tx) = TELL.get() {
+                            _ = tx.try_send(Event::Start);
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+pub fn start(tx: Tx) {
+    _ = TELL.set(tx);
+    thread("keys", || unsafe {
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), None, 0).is_err() {
+            return;
+        }
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+    });
+}
+
+static PICKING: AtomicBool = AtomicBool::new(false);
+static PICKED: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 {
+        match w.0 as u32 {
+            WM_LBUTTONDOWN => return LRESULT(1),
+            WM_LBUTTONUP => {
+                PICKED.store(true, Relaxed);
+                return LRESULT(1);
+            }
+            WM_RBUTTONDOWN => return LRESULT(1),
+            WM_RBUTTONUP => {
+                DROPPED.store(true, Relaxed);
+                return LRESULT(1);
+            }
+            _ => {}
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+/// Follows the pointer and reports the colour below it until the next click. That click
+/// goes nowhere else. The right button or Escape gives up.
+pub fn pick_colour(tx: Tx) {
+    if PICKING.swap(true, Relaxed) {
+        return;
+    }
+    thread("colour", move || unsafe {
+        PICKED.store(false, Relaxed);
+        DROPPED.store(false, Relaxed);
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) {
+            SetTimer(None, 0, 40, None);
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).as_bool() {
+                let mut p = POINT::default();
+                _ = GetCursorPos(&mut p);
+                let dc = GetDC(None);
+                let c = GetPixel(dc, p.x, p.y).0;
+                ReleaseDC(None, dc);
+                let done = PICKED.load(Relaxed);
+                if DROPPED.load(Relaxed) || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
+                    _ = tx.send_blocking(Event::Colour(None));
+                    break;
+                }
+                let colour = [c as u8, (c >> 8) as u8, (c >> 16) as u8];
+                if tx.send_blocking(Event::Colour(Some((colour, done)))).is_err() || done {
+                    break;
+                }
+            }
+            _ = UnhookWindowsHookEx(hook);
+        }
+        PICKING.store(false, Relaxed);
+    });
+}
