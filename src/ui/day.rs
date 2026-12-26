@@ -2,16 +2,11 @@
 
 use super::input::{InputEvent, TextInput};
 use super::living::{Kind, Living};
-use super::quick::{after_close, grip};
+use super::quick::after_close;
 use super::*;
 use crate::day::{DAYS, MONTHS, appointment, date, days, short, span, weekday};
-use crate::dust;
 use crate::hub::Hub;
 use crate::keep::Task;
-use crate::sys::media;
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// The most it may take. It is only as high as the day is full.
@@ -20,7 +15,6 @@ pub const SIZE: (f32, f32) = (430., 830.);
 const CLIPS: f32 = 5.;
 const PLANS: f32 = 3.;
 const HEAD: f32 = 150.;
-const COVER: f32 = 68.;
 const ROW: f32 = 36.;
 
 type Cx<'a> = Context<'a, Day>;
@@ -34,8 +28,7 @@ enum Tab {
 pub struct Day {
     hub: Entity<Hub>,
     head: Entity<Living>,
-    /// For music without a cover, drawn when it is first needed.
-    record: Option<Arc<RenderImage>>,
+    song: Entity<song::Player>,
     tab: Tab,
     /// The day whose plans are listed, and one that lies in the week or month on show.
     chosen: i64,
@@ -46,9 +39,6 @@ pub struct Day {
     unclear: bool,
     task: Entity<TextInput>,
     plan: Entity<TextInput>,
-    /// Where the song will go on, in parts of its length, while the line is dragged.
-    seek: Option<f32>,
-    held: Rc<Cell<bool>>,
 }
 
 fn small_date(day: i64) -> String {
@@ -103,16 +93,10 @@ fn first_of_month(day: i64) -> i64 {
 impl Day {
     pub fn new(hub: Entity<Hub>, _: &mut Window, cx: &mut Cx) -> Self {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
-        cx.on_release(|this, cx| {
-            if let Some(r) = this.record.take() {
-                cx.drop_image(r, None);
-            }
-        })
-        .detach();
         let today = hub.read(cx).today();
         Self {
             head: cx.new(|cx| Living::new(Kind::Head, HEAD, HEAD, cx)),
-            record: None,
+            song: cx.new(|cx| song::Player::new(hub.clone(), false, cx)),
             tab: Tab::Clipboard,
             chosen: today,
             around: today,
@@ -121,8 +105,6 @@ impl Day {
             unclear: false,
             task: Self::input("Add something to do", Self::add_task, cx),
             plan: Self::input("Add to today: lunch 13:00", Self::add_plan, cx),
-            seek: None,
-            held: Default::default(),
             hub,
         }
     }
@@ -207,104 +189,6 @@ impl Day {
             .child(div().text_size(pt(19.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(greeting))
             .child(note(format!("{name}, {d} {}", MONTHS[m as usize - 1])).mt(px(1.)))
             .child(div().mt(px(8.)).text_size(pt(46.)).line_height(px(52.)).font_weight(FontWeight::BOLD).text_color(white()).child(format!("{hour}:{minute:02}")))
-    }
-
-    fn drag(&mut self, at: f32, done: bool, cx: &mut Cx) {
-        self.seek = (!done).then_some(at);
-        if done {
-            self.hub.update(cx, |hub, cx| {
-                if let Some(m) = &mut hub.media {
-                    // The player answers a moment later.
-                    (m.position, m.at) = (at as f64 * m.length, Instant::now());
-                    _ = hub.player.send(media::Do::Seek(m.position));
-                }
-                cx.notify();
-            });
-        }
-        cx.notify();
-    }
-
-    fn player(&mut self, scale: f32, cx: &mut Cx) -> Option<Div> {
-        let hub = self.hub.read(cx);
-        let m = hub.media.as_ref()?;
-        let (title, artist, playing, length) = (m.title.clone(), m.artist.clone(), m.playing, m.length);
-        let at = self.seek.map_or(m.now(), |s| s as f64 * length);
-        let picture = match hub.cover.clone() {
-            Some(c) => c,
-            None => self.record.get_or_insert_with(|| dust::record(COVER, scale, 0.)).clone(),
-        };
-        let part = if length > 0. { (at / length) as f32 } else { 0. };
-        let send = |id: &'static str, symbol: &str, size: f32, order: fn() -> media::Do| {
-            let hub = self.hub.clone();
-            button(id, symbol, size).on_click(move |_, _, cx| {
-                hub.update(cx, |hub, cx| {
-                    _ = hub.player.send(order());
-                    if hub.demo && matches!(order(), media::Do::Toggle)
-                        && let Some(m) = &mut hub.media
-                    {
-                        (m.position, m.at, m.playing) = (m.now(), Instant::now(), !m.playing);
-                        cx.notify();
-                    }
-                });
-            })
-        };
-        let line = div()
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .text_size(pt(11.))
-            .text_color(ink(SOFT))
-            .child(div().w(px(32.)).flex_none().child(short(at)))
-            .child(
-                div()
-                    .id("seek")
-                    .relative()
-                    .flex_1()
-                    .h(px(16.))
-                    .cursor_pointer()
-                    .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(ink(0.14)))
-                    .child(div().absolute().left_0().top(px(6.)).h(px(4.)).w(relative(part)).rounded_full().bg(blue()))
-                    .child(div().absolute().left(relative(part)).ml(px(-5.)).top(px(3.)).size(px(10.)).rounded_full().bg(white()))
-                    .child(grip(&self.held, &cx.entity(), Self::drag)),
-            )
-            .child(div().w(px(32.)).flex_none().text_right().child(short(length)));
-        Some(
-            card()
-                .h(px(92.))
-                .flex_none()
-                .p(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(13.))
-                .child(img(picture).size(px(COVER)).flex_none().rounded(px(9.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .h_full()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(div().text_size(pt(14.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(title))
-                                        .child(note(artist).truncate()),
-                                )
-                                .child(send("back", "prev", 30., || media::Do::Back))
-                                .child(send("toggle", if playing { "pause" } else { "play" }, 36., || media::Do::Toggle))
-                                .child(send("next", "next", 30., || media::Do::Next)),
-                        )
-                        // A live stream has no end to jump to.
-                        .children((length > 0.).then_some(line)),
-                ),
-        )
     }
 
     fn timer_row(&self, cx: &mut Cx) -> Div {
@@ -560,8 +444,8 @@ impl Day {
 }
 
 impl Render for Day {
-    fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let root = div().w_full().p(px(PAD)).flex().flex_col().gap(px(10.)).child(self.header(cx)).children(self.player(window.scale_factor(), cx)).child(self.timer_row(cx));
+    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let root = div().w_full().p(px(PAD)).flex().flex_col().gap(px(10.)).child(self.header(cx)).children(self.hub.read(cx).media.is_some().then(|| card().flex_none().child(self.song.clone()))).child(self.timer_row(cx));
         // The whole month takes the place of the lists, so that the panel does not outgrow the screen.
         let root = if self.whole_month { root } else { root.child(self.tabs(cx)).child(self.list(cx)) };
         root.child(self.calendar(cx)).child(self.plans(cx))

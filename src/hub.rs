@@ -22,6 +22,8 @@ pub enum Panel {
     Peek(String),
     /// How the bar looks.
     Look,
+    /// The song that is playing, below the pointer.
+    Song,
 }
 
 /// A program on the bar with its open windows.

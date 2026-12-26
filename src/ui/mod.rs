@@ -11,6 +11,7 @@ pub mod menu;
 pub mod peek;
 pub mod quick;
 pub mod sheet;
+pub mod song;
 pub mod stage;
 pub mod start;
 
