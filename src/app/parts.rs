@@ -247,3 +247,16 @@ pub fn popup(at: Point<Pixels>, lines: Vec<AnyElement>, out: impl Fn(&MouseDownE
         .with_animation("popup", ease, |d, t| d.opacity(t));
     deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1)
 }
+
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(9.)).py(px(5.)).rounded(px(8.)).bg(rgb(0x22262E)).border_1().border_color(ink(0.10)).font_family("Inter").text_size(pt(12.)).text_color(ink(TEXT)).child(self.0)
+    }
+}
+
+/// A word about a button that has only a symbol.
+pub fn tip(text: &'static str, cx: &mut App) -> AnyView {
+    cx.new(|_| Tip(text)).into()
+}

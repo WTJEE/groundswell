@@ -43,7 +43,7 @@ pub fn fill(t: &mut Tasks) {
         for i in 0..n {
             let key = Key { pid, born: born + i as i64 };
             let gpu = share(i, gpu as f32) / 1000.;
-            t.procs.push(Proc { key, parent: lead.pid, name: file.into(), threads: 6 + pid % 31, handles: 240, memory: share(i, (memory << 20) as f32) as u64, cpu: share(i, cpu as f32) / 1000., disk: share(i, disk as f32 * 1024.), gpu, lead });
+            t.procs.push(Proc { key, parent: lead.pid, name: file.into(), threads: 6 + pid % 31, memory: share(i, (memory << 20) as f32) as u64, cpu: share(i, cpu as f32) / 1000., disk: share(i, disk as f32 * 1024.), gpu, lead });
             let right = if procs::vital(file, path) { Right::Vital } else if name == "Backup" { Right::Admin } else { Right::Yes };
             t.about.insert(key, About { key, path: path.into(), title: Some(name.into()), right, services: vec![] });
             pid += 4;

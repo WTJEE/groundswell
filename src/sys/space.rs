@@ -244,10 +244,6 @@ impl Tree {
         d.first..d.first + d.folders
     }
 
-    pub fn all_folders(&self) -> usize {
-        self.dirs.len()
-    }
-
     /// Takes something out that is not there any more: a folder, or a file in it.
     pub fn forget(&mut self, folder: u32, name: Option<&str>, size: u64, files: u32) {
         let gone: Vec<bool> = self.big.iter().map(|b| name.map_or_else(|| self.trail(b.folder).contains(&folder), |n| b.folder == folder && b.name == n)).collect();
@@ -352,7 +348,7 @@ mod tests {
         std::fs::hard_link(&big, y.0.join(r"b\again.bin")).unwrap();
         junction(&y.0.join(r"b\round"), &y.0);
         let mut t = scan(&y.0, &AtomicBool::new(false), |_| ());
-        assert_eq!((t.files(0), t.all_folders(), t.closed, t.big.len()), (5, 4, 0, 1));
+        assert_eq!((t.files(0), t.dirs.len(), t.closed, t.big.len()), (5, 4, 0, 1));
         assert_eq!(t.size(0), (3 << 20) + 3 * 12288);
         let names: Vec<_> = t.folders(0).map(|i| t.name(i)).collect();
         assert_eq!(names, ["a", "b"]);

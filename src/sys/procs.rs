@@ -104,7 +104,6 @@ pub struct Proc {
     pub parent: u32,
     pub name: Arc<str>,
     pub threads: u32,
-    pub handles: u32,
     /// What it alone holds, in bytes.
     pub memory: u64,
     /// Part of the whole processor, 0..1.
@@ -158,7 +157,7 @@ impl Sampler {
             let name = before.map_or_else(|| String::from_utf16_lossy(name).into(), |p| p.name.clone());
             let (cpu, rate) = before.map_or((0., 0.), |p| (((time - p.time) as f32 / 1e7 / span / cores).clamp(0., 1.), ((bytes - p.bytes) as f32 / span).max(0.)));
             next.insert(key, Past { name: name.clone(), time, bytes });
-            out.push(Proc { key, parent: r.InheritedFromUniqueProcessId as u32, name, threads: r.NumberOfThreads, handles: r.HandleCount, memory: r.WorkingSetPrivateSize.max(0) as u64, cpu, disk: rate, gpu: 0., lead: key });
+            out.push(Proc { key, parent: r.InheritedFromUniqueProcessId as u32, name, threads: r.NumberOfThreads, memory: r.WorkingSetPrivateSize.max(0) as u64, cpu, disk: rate, gpu: 0., lead: key });
         });
         group(&mut out, windows);
         out
@@ -525,7 +524,7 @@ mod tests {
 
     fn p(pid: u32, parent: u32, name: &str) -> Proc {
         let key = Key { pid, born: pid as i64 };
-        Proc { key, parent, name: name.into(), threads: 1, handles: 1, memory: 0, cpu: 0., disk: 0., gpu: 0., lead: key }
+        Proc { key, parent, name: name.into(), threads: 1, memory: 0, cpu: 0., disk: 0., gpu: 0., lead: key }
     }
 
     fn leads(mut all: Vec<Proc>, windows: &[u32]) -> Vec<u32> {
