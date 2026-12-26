@@ -1,0 +1,717 @@
+//! What is in a folder, read as fast as Windows gives it and kept in as little memory as
+//! it needs: all names in one piece, and 32 bytes for each file.
+
+use super::{thread, wide};
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString, c_void};
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+
+pub const DIR: u8 = 1;
+pub const HIDDEN: u8 = 2;
+/// Points to somewhere else, so nobody should look for files below it.
+pub const LINK: u8 = 4;
+/// Its contents are not on this computer yet; reading them would download them.
+pub const CLOUD: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Item {
+    at: u32,
+    len: u16,
+    /// Where the last part of the name begins. Only finds have folders before it.
+    leaf: u16,
+    /// Which of the endings of the folder it has.
+    pub ext: u16,
+    pub flags: u8,
+    pub size: u64,
+    /// When it was changed, as Windows counts: 100 ns since 1601.
+    pub time: u64,
+}
+
+impl Item {
+    pub fn is(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+/// A folder and everything in it, or finds from many folders below it.
+#[derive(Clone, Debug, Default)]
+pub struct Folder {
+    pub path: PathBuf,
+    /// In the encoding Rust uses for names of Windows, which holds every name there can be.
+    names: Vec<u8>,
+    pub items: Vec<Item>,
+    /// All endings in here, in small letters. The first one is none.
+    pub exts: Vec<Box<str>>,
+    known: HashMap<Box<str>, u16>,
+}
+
+/// Only what can be seen counts.
+impl PartialEq for Folder {
+    fn eq(&self, o: &Self) -> bool {
+        self.path == o.path && self.items == o.items && self.names == o.names
+    }
+}
+
+impl Folder {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, exts: vec!["".into()], ..Default::default() }
+    }
+
+    fn ending(&mut self, name: &[u8]) -> u16 {
+        let Some(dot) = name.iter().rposition(|b| *b == b'.').filter(|i| *i > 0 && name.len() - i <= 16) else { return 0 };
+        let Ok(ext) = std::str::from_utf8(&name[dot + 1..]) else { return 0 };
+        // Most files have the ending of the one before them.
+        if let Some(last) = self.items.last().map(|l| l.ext).filter(|l| self.exts[*l as usize].eq_ignore_ascii_case(ext)) {
+            return last;
+        }
+        let ext = ext.to_lowercase().into_boxed_str();
+        if let Some(i) = self.known.get(&ext) {
+            return *i;
+        }
+        let Ok(i) = u16::try_from(self.exts.len()) else { return 0 };
+        self.known.insert(ext.clone(), i);
+        self.exts.push(ext);
+        i
+    }
+
+    /// `below` is the way from the path of this folder to the one the item is in.
+    pub fn push(&mut self, below: &OsStr, name: &OsStr, flags: u8, size: u64, time: u64) {
+        let (below, name) = (below.as_encoded_bytes(), name.as_encoded_bytes());
+        let leaf = if below.is_empty() { 0 } else { below.len() + 1 };
+        let (Ok(at), Ok(leaf), Ok(len)) = (u32::try_from(self.names.len()), u16::try_from(leaf), u16::try_from(leaf + name.len())) else { return };
+        if leaf > 0 {
+            self.names.extend_from_slice(below);
+            self.names.push(b'\\');
+        }
+        self.names.extend_from_slice(name);
+        let ext = if flags & DIR != 0 { 0 } else { self.ending(name) };
+        self.items.push(Item { at, len, leaf, ext, flags, size, time });
+    }
+
+    fn bytes(&self, i: usize) -> &[u8] {
+        let it = &self.items[i];
+        &self.names[it.at as usize..][..it.len as usize]
+    }
+
+    fn leaf(&self, i: usize) -> &[u8] {
+        &self.bytes(i)[self.items[i].leaf as usize..]
+    }
+
+    /// The name with the folders before it, for telling items apart.
+    pub fn key(&self, i: usize) -> &[u8] {
+        self.bytes(i)
+    }
+
+    pub fn name(&self, i: usize) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.leaf(i))
+    }
+
+    /// The folder a find is in, seen from the one that was searched.
+    pub fn below(&self, i: usize) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.bytes(i)[..(self.items[i].leaf as usize).saturating_sub(1)])
+    }
+
+    pub fn path(&self, i: usize) -> PathBuf {
+        // SAFETY: the bytes came from an OsStr and were only cut where one began or ended.
+        self.path.join(unsafe { OsStr::from_encoded_bytes_unchecked(self.bytes(i)) })
+    }
+
+    pub fn ext(&self, i: usize) -> &str {
+        &self.exts[self.items[i].ext as usize]
+    }
+
+    pub fn find(&self, name: &OsStr) -> Option<usize> {
+        let name = name.as_encoded_bytes();
+        (0..self.items.len()).find(|i| self.leaf(*i) == name)
+    }
+
+    fn copy(&mut self, from: &Folder, i: usize, below: &OsStr) {
+        let it = from.items[i];
+        // SAFETY: as in `path`.
+        self.push(below, unsafe { OsStr::from_encoded_bytes_unchecked(from.leaf(i)) }, it.flags, it.size, it.time);
+    }
+}
+
+/// Why there is nothing to see.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trouble {
+    Missing,
+    Denied,
+    /// The drive or the other computer is not there.
+    Away,
+    /// It is a file.
+    File,
+    Other(String),
+}
+
+impl From<io::Error> for Trouble {
+    fn from(e: io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(2 | 3 | 123 | 161) => Self::Missing,
+            Some(5 | 1326) => Self::Denied,
+            Some(15 | 21 | 53 | 55 | 64 | 67 | 1005 | 1167 | 1231 | 1617) => Self::Away,
+            Some(267) => Self::File,
+            _ => Self::Other(e.to_string()),
+        }
+    }
+}
+
+/// Reads a folder. `so_far` sees it after each part and may end the reading.
+pub fn read(path: &Path, mut so_far: impl FnMut(&Folder) -> bool) -> Result<Folder, Trouble> {
+    const ROOM: usize = 256 << 10;
+    let mut all = Folder::new(path.into());
+    // Lets everyone else go on using the folder.
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0 | SYNCHRONIZE.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    let mut room = vec![0u64; ROOM / 8];
+    // The first part is small, so that there is something to see at once.
+    let mut take = 64 << 10;
+    loop {
+        let got = unsafe { GetFileInformationByHandleEx(HANDLE(dir.as_raw_handle()), FileFullDirectoryInfo, room.as_mut_ptr() as *mut c_void, take as u32) };
+        if let Err(e) = got {
+            let e = io::Error::from_raw_os_error(e.code().0 & 0xFFFF);
+            return match e.raw_os_error() {
+                // No more files, or nothing at all, not even the dots.
+                Some(18 | 2) => Ok(all),
+                // Some file systems only know the old way.
+                Some(1 | 50 | 87) if all.items.is_empty() => slowly(path),
+                Some(87) => Err(Trouble::File),
+                _ => Err(e.into()),
+            };
+        }
+        let mut at = 0;
+        loop {
+            // SAFETY: Windows filled the room with a chain of these, each at a multiple of 8.
+            let (info, name) = unsafe {
+                let info = (room.as_ptr() as *const u8).add(at) as *const FILE_FULL_DIR_INFO;
+                let name = std::slice::from_raw_parts(&raw const (*info).FileName as *const u16, (*info).FileNameLength as usize / 2);
+                (&*info, name)
+            };
+            if !matches!(name, [46] | [46, 46]) {
+                let mut plain = [0u8; 260];
+                let long;
+                // Nearly all names are plain letters, which need no translation.
+                let name = if name.len() <= plain.len() && name.iter().all(|c| *c < 128) {
+                    plain.iter_mut().zip(name).for_each(|(p, c)| *p = *c as u8);
+                    std::str::from_utf8(&plain[..name.len()]).map(OsStr::new).unwrap_or_default()
+                } else {
+                    long = OsString::from_wide(name);
+                    &long
+                };
+                all.push(OsStr::new(""), name, flags(info.FileAttributes, info.EaSize), info.EndOfFile as u64, info.LastWriteTime as u64);
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            at += info.NextEntryOffset as usize;
+        }
+        take = ROOM;
+        if !so_far(&all) {
+            return Ok(all);
+        }
+    }
+}
+
+fn flags(attributes: u32, tag: u32) -> u8 {
+    let has = |a: FILE_FLAGS_AND_ATTRIBUTES| attributes & a.0 != 0;
+    // Symbolic links and places where another folder was hung in.
+    let link = has(FILE_ATTRIBUTE_REPARSE_POINT) && matches!(tag, 0xA000_000C | 0xA000_0003);
+    let cloud = has(FILE_ATTRIBUTE_OFFLINE) || has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) || has(FILE_ATTRIBUTE_RECALL_ON_OPEN);
+    let mut f = 0;
+    for (on, flag) in [(has(FILE_ATTRIBUTE_DIRECTORY), DIR), (has(FILE_ATTRIBUTE_HIDDEN), HIDDEN), (link, LINK), (cloud, CLOUD)] {
+        f |= if on { flag } else { 0 };
+    }
+    f
+}
+
+fn slowly(path: &Path) -> Result<Folder, Trouble> {
+    let mut all = Folder::new(path.into());
+    for f in std::fs::read_dir(path)?.flatten() {
+        let Ok(m) = f.metadata() else { continue };
+        let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
+        all.push(OsStr::new(""), &f.file_name(), flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
+    }
+    Ok(all)
+}
+
+/// Latin letters without their marks, from À on, so that "Łódź" stands beside "Lodz".
+const BARE: &[u8; 192] = b"aaaaaaaceeeeiiiidnoooooxouuuuytsaaaaaaaceeeeiiiidnoooooxouuuuytyaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+
+/// A name in small bare letters, for searching.
+fn bare(name: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    if name.is_ascii() {
+        return out.extend(name.iter().map(u8::to_ascii_lowercase));
+    }
+    for c in String::from_utf8_lossy(name).chars().flat_map(char::to_lowercase) {
+        match c as usize {
+            i @ 0xC0..0x180 => out.push(BARE[i - 0xC0]),
+            _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+}
+
+/// Writes a name so that comparing bytes gives the order people expect: signs, then numbers
+/// by their value, then letters, whether large, small or marked.
+fn natural(name: &[u8], small: &mut Vec<u8>, out: &mut Vec<u8>) {
+    bare(name, small);
+    let mut i = 0;
+    while i < small.len() {
+        let c = small[i];
+        if c.is_ascii_digit() {
+            let zeros = small[i..].iter().take_while(|c| **c == b'0').count();
+            let digits = small[i + zeros..].iter().take_while(|c| c.is_ascii_digit()).count();
+            // More digits make a larger number, whatever they are.
+            out.extend([b'0', digits.min(255) as u8]);
+            out.extend_from_slice(&small[i + zeros..i + zeros + digits]);
+            i += zeros + digits;
+            continue;
+        }
+        if c > b'9' && c < 128 && !c.is_ascii_lowercase() {
+            out.push(b'/');
+        }
+        out.push(c);
+        i += 1;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum By {
+    Name,
+    Date,
+    Kind,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Sort {
+    pub by: By,
+    /// The last one first.
+    pub down: bool,
+}
+
+impl Sort {
+    pub fn code(self) -> u8 {
+        self.by as u8 * 2 + self.down as u8
+    }
+
+    pub fn from_code(c: u8) -> Self {
+        Self { by: [By::Name, By::Date, By::Kind, By::Size][(c / 2).min(3) as usize], down: c % 2 == 1 }
+    }
+}
+
+/// The order in which to show what is in a folder. Folders come first.
+pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
+    // The names, ready for comparing, for each part of the folder in one piece.
+    const PART: usize = 4096;
+    let keys: Vec<(Vec<u8>, Vec<u32>)> = f
+        .items
+        .par_chunks(PART)
+        .enumerate()
+        .map(|(p, part)| {
+            let (mut small, mut all, mut ends) = (vec![], Vec::with_capacity(part.len() * 24), Vec::with_capacity(part.len()));
+            for i in 0..part.len() {
+                natural(f.leaf(p * PART + i), &mut small, &mut all);
+                ends.push(all.len() as u32);
+            }
+            (all, ends)
+        })
+        .collect();
+    let key = |i: u32| {
+        let ((all, ends), n) = (&keys[i as usize / PART], i as usize % PART);
+        &all[if n == 0 { 0 } else { ends[n - 1] as usize }..ends[n] as usize]
+    };
+    let kinds: Vec<u32> = if sort.by == By::Kind {
+        let names: Vec<_> = f.exts.iter().map(|e| crate::app::files::kinds::name(e)).collect();
+        let mut sorted: Vec<_> = names.iter().collect();
+        sorted.sort_unstable();
+        names.iter().map(|n| sorted.partition_point(|s| *s < n) as u32).collect()
+    } else {
+        vec![]
+    };
+    // What decides most often travels along with the number: folder or not, and the start of
+    // the name, the date and so on.
+    let mut all: Vec<(bool, u64, u32)> = (0..f.items.len() as u32)
+        .into_par_iter()
+        .map(|i| {
+            let it = &f.items[i as usize];
+            let first = match sort.by {
+                By::Name => {
+                    let (k, mut first) = (key(i), [0; 8]);
+                    let n = k.len().min(8);
+                    first[..n].copy_from_slice(&k[..n]);
+                    u64::from_be_bytes(first)
+                }
+                By::Date => it.time,
+                By::Kind => kinds[it.ext as usize] as u64,
+                By::Size => it.size,
+            };
+            (!it.is(DIR), first, i)
+        })
+        .collect();
+    let turn = |o: Ordering| if sort.down { o.reverse() } else { o };
+    all.par_sort_unstable_by(|a, b| {
+        let names = || key(a.2).cmp(key(b.2)).then_with(|| f.bytes(a.2 as usize).cmp(f.bytes(b.2 as usize)));
+        a.0.cmp(&b.0).then_with(|| turn(a.1.cmp(&b.1))).then_with(|| if sort.by == By::Name { turn(names()) } else { names() })
+    });
+    all.into_iter().map(|a| a.2).collect()
+}
+
+/// What someone looks for: a part of a name, or a pattern with * and ?.
+pub struct Wanted {
+    text: Vec<u8>,
+    pattern: bool,
+}
+
+impl Wanted {
+    pub fn new(typed: &str) -> Self {
+        let mut text = vec![];
+        bare(typed.trim().as_bytes(), &mut text);
+        Self { pattern: text.contains(&b'*') || text.contains(&b'?'), text }
+    }
+
+    pub fn fits(&self, name: &[u8], small: &mut Vec<u8>) -> bool {
+        bare(name, small);
+        if self.pattern {
+            return glob(&self.text, small);
+        }
+        let Some(first) = self.text.first() else { return true };
+        small.len() >= self.text.len() && small[..=small.len() - self.text.len()].iter().enumerate().any(|(i, c)| c == first && small[i..].starts_with(&self.text))
+    }
+}
+
+fn glob(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut p, mut n, mut back) = (0, 0, None);
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                back = Some((p, n));
+                p += 1;
+            }
+            Some(c) if *c == name[n] || *c == b'?' => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                // The last star takes one more.
+                let Some((star, from)) = back else { return false };
+                back = Some((star, from + 1));
+                (p, n) = (star + 1, from + 1);
+            }
+        }
+    }
+    pattern[p..].iter().all(|c| *c == b'*')
+}
+
+/// The part of `order` that is shown.
+pub fn shown(f: &Folder, order: &[u32], hidden: bool, typed: &str) -> Vec<u32> {
+    let wanted = Wanted::new(typed);
+    if hidden && wanted.text.is_empty() {
+        return order.to_vec();
+    }
+    let parts: Vec<Vec<u32>> = order
+        .par_chunks(8192)
+        .map(|part| {
+            let mut small = vec![];
+            part.iter().copied().filter(|i| (hidden || !f.items[*i as usize].is(HIDDEN)) && wanted.fits(f.leaf(*i as usize), &mut small)).collect()
+        })
+        .collect();
+    parts.concat()
+}
+
+/// What the reader of a folder says.
+pub enum News {
+    /// The folder so far, its order, and whether that is all.
+    Read(Arc<Folder>, Vec<u32>, bool),
+    Trouble(Trouble),
+}
+
+/// An event of Windows.
+struct Bell(HANDLE);
+
+// SAFETY: events may be used from every thread.
+unsafe impl Send for Bell {}
+unsafe impl Sync for Bell {}
+
+impl Drop for Bell {
+    fn drop(&mut self) {
+        unsafe { _ = CloseHandle(self.0) };
+    }
+}
+
+/// Reads a folder on a thread of its own and again whenever it changes, until it is dropped.
+pub struct Reader {
+    stop: Arc<Bell>,
+    /// As `Sort::code`.
+    pub sort: Arc<AtomicU8>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe { _ = SetEvent(self.stop.0) };
+    }
+}
+
+impl Reader {
+    pub fn start(path: PathBuf, sort: Sort, tell: impl Fn(News) -> bool + Send + 'static) -> Option<Self> {
+        let stop = Arc::new(Bell(unsafe { CreateEventW(None, true, false, None) }.ok()?));
+        let sort = Arc::new(AtomicU8::new(sort.code()));
+        let (bell, how) = (stop.clone(), sort.clone());
+        thread("folder", move || follow(&path, &bell, &how, tell));
+        Some(Self { stop, sort })
+    }
+}
+
+/// Holding a drive that can be pulled out would keep it from being ejected.
+fn is_fixed(path: &Path) -> bool {
+    let root: PathBuf = path.components().take(2).collect();
+    unsafe { GetDriveTypeW(wide(&root.to_string_lossy()).ptr()) == DRIVE_FIXED }
+}
+
+fn follow(path: &Path, stop: &Bell, sort: &AtomicU8, tell: impl Fn(News) -> bool) {
+    let stopped = |wait: Duration| unsafe { WaitForSingleObject(stop.0, wait.as_millis() as u32) == WAIT_OBJECT_0 };
+    let how = || Sort::from_code(sort.load(Relaxed));
+    // Watching begins before reading, so that no change gets lost between them.
+    let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let watch = || if is_fixed(path) { unsafe { FindFirstChangeNotificationW(wide(&long(path)).ptr(), false, what) }.ok().map(Bell) } else { None };
+    let mut watched = watch();
+    let mut last: Option<Result<Arc<Folder>, Trouble>> = None;
+    let mut stamp = std::fs::metadata(path).ok().map(|m| m.last_write_time());
+    loop {
+        let begun = Instant::now();
+        let mut next = Duration::ZERO;
+        let first = last.is_none();
+        let read = read(path, |so_far| {
+            // Later parts are shown now and then only, because each one is a copy.
+            if first && begun.elapsed() >= next {
+                next = (begun.elapsed() * 3).max(Duration::from_millis(250));
+                let f = so_far.clone();
+                let o = order(&f, how());
+                if !tell(News::Read(Arc::new(f), o, false)) {
+                    return false;
+                }
+            }
+            !stopped(Duration::ZERO)
+        })
+        .map(Arc::new);
+        if stopped(Duration::ZERO) {
+            return;
+        }
+        if last.as_ref() != Some(&read) {
+            let news = match &read {
+                Ok(f) => News::Read(f.clone(), order(f, how()), true),
+                Err(t) => News::Trouble(t.clone()),
+            };
+            if !tell(news) {
+                return;
+            }
+        }
+        let gone = read.is_err();
+        last = Some(read);
+        // A folder that changes all the time may take a twentieth of a processor, no more.
+        if stopped((begun.elapsed() * 20).max(Duration::from_millis(if first { 30 } else { 250 }))) {
+            return;
+        }
+        match (&watched, gone) {
+            (Some(w), false) => unsafe {
+                if WaitForMultipleObjects(&[stop.0, w.0], false, u32::MAX) == WAIT_OBJECT_0 {
+                    return;
+                }
+                // Changes come in bunches.
+                if stopped(Duration::from_millis(50)) {
+                    return;
+                }
+                if FindNextChangeNotification(w.0).is_err() {
+                    watched = None;
+                }
+            },
+            // Without a word from Windows, the folder itself tells when something came or went.
+            _ => loop {
+                if stopped(Duration::from_secs(2)) {
+                    return;
+                }
+                let now = std::fs::metadata(path).ok().map(|m| m.last_write_time());
+                if now != stamp || gone && now.is_some() && !matches!(last, Some(Err(Trouble::Denied | Trouble::File))) {
+                    stamp = now;
+                    if gone {
+                        watched = watch();
+                    }
+                    break;
+                }
+            },
+        }
+    }
+}
+
+/// The way to write a path that may be longer than 260 letters.
+fn long(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    if p.len() < 240 || p.starts_with(r"\\?\") {
+        return p.into();
+    }
+    p.strip_prefix(r"\\").map_or_else(|| format!(r"\\?\{p}"), |share| format!(r"\\?\UNC\{share}"))
+}
+
+/// Goes through all folders below one, on several threads. `see` gets each folder with the
+/// way to it. Ends when there are no more, or when `stop` is set.
+pub fn walk(root: &Path, stop: &AtomicBool, see: impl Fn(&OsStr, &Folder) + Sync) {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    // What waits, and how many are at work and may add more.
+    let list = Mutex::new((vec![PathBuf::new()], 0));
+    let more = Condvar::new();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut all = list.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if stop.load(Relaxed) || all.0.is_empty() && all.1 == 0 {
+                        return more.notify_all();
+                    }
+                    let Some(below) = all.0.pop() else {
+                        all = more.wait(all).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    all.1 += 1;
+                    drop(all);
+                    let found = read(&root.join(&below), |_| !stop.load(Relaxed)).unwrap_or_default();
+                    see(below.as_os_str(), &found);
+                    let deeper = (0..found.items.len()).filter(|i| found.items[*i].is(DIR) && !found.items[*i].is(LINK)).map(|i| below.join(OsStr::new(&*unsafe_name(&found, i))));
+                    all = list.lock().unwrap_or_else(|e| e.into_inner());
+                    all.0.extend(deeper);
+                    all.1 -= 1;
+                    more.notify_all();
+                }
+            });
+        }
+    });
+}
+
+fn unsafe_name(f: &Folder, i: usize) -> &OsStr {
+    // SAFETY: as in `Folder::path`.
+    unsafe { OsStr::from_encoded_bytes_unchecked(f.leaf(i)) }
+}
+
+/// More finds than this help nobody.
+pub const MOST: usize = 100_000;
+
+/// Looks for names below a folder. `tell` gets everything found so far now and then, and
+/// at the end once more, with true.
+pub fn search(root: &Path, typed: &str, hidden: bool, stop: &AtomicBool, tell: impl Fn(Arc<Folder>, bool) + Sync) {
+    let wanted = Wanted::new(typed);
+    let begun = Instant::now();
+    let found = Mutex::new((Folder::new(root.into()), Duration::ZERO, 0));
+    walk(root, stop, |below, f| {
+        let mut small = vec![];
+        let hits: Vec<usize> = (0..f.items.len()).filter(|i| (hidden || !f.items[*i].is(HIDDEN)) && wanted.fits(f.leaf(*i), &mut small)).collect();
+        let mut all = found.lock().unwrap_or_else(|e| e.into_inner());
+        hits.into_iter().for_each(|i| all.0.copy(f, i, below));
+        if all.0.items.len() >= MOST {
+            stop.store(true, Relaxed);
+        }
+        let now = begun.elapsed();
+        if now >= all.1 && all.0.items.len() > all.2 {
+            all.1 = now + (now / 4).max(Duration::from_millis(100));
+            all.2 = all.0.items.len();
+            let copy = Arc::new(all.0.clone());
+            drop(all);
+            tell(copy, false);
+        }
+    });
+    tell(Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner()).0), true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(names: &[(&str, u8, u64, u64)]) -> Folder {
+        let mut f = Folder::new(r"C:\x".into());
+        names.iter().for_each(|n| f.push(OsStr::new(""), OsStr::new(n.0), n.1, n.2, n.3));
+        f
+    }
+
+    fn sorted(f: &Folder, by: By, down: bool) -> Vec<String> {
+        order(f, Sort { by, down }).into_iter().map(|i| f.name(i as usize).into()).collect()
+    }
+
+    #[test]
+    fn names_stand_in_the_order_people_expect() {
+        let f = folder(&["b.txt", "a10", "a9", "A2", "Łódź", "lody", "lodz", "_x", "2", "10", "a", "żaba", "zebra", "a 1", "漢字"].map(|n| (n, 0, 0, 0)));
+        assert_eq!(sorted(&f, By::Name, false), ["_x", "2", "10", "a", "a 1", "A2", "a9", "a10", "b.txt", "lody", "lodz", "Łódź", "żaba", "zebra", "漢字"]);
+        assert_eq!(BARE[0x141 - 0xC0], b'l');
+        assert_eq!(BARE[0x17A - 0xC0], b'z');
+    }
+
+    #[test]
+    fn folders_come_first_whatever_the_order() {
+        let f = folder(&[("b", 0, 5, 3), ("a", 0, 9, 1), ("z", DIR, 0, 2), ("y", DIR, 0, 9)]);
+        assert_eq!(sorted(&f, By::Name, true), ["z", "y", "b", "a"]);
+        assert_eq!(sorted(&f, By::Size, true), ["y", "z", "a", "b"]);
+        assert_eq!(sorted(&f, By::Date, false), ["z", "y", "a", "b"]);
+    }
+
+    #[test]
+    fn looking_for_names() {
+        let fits = |typed: &str, name: &str| Wanted::new(typed).fits(name.as_bytes(), &mut vec![]);
+        assert!(fits("lodz", "Moja Łódź.TXT") && fits("ŁÓDŹ", "lodz") && fits("", "x"));
+        assert!(fits("*.txt", "a.TXT") && fits("a?c*", "abcdef") && fits("*b*d", "abcbd"));
+        assert!(!fits("*.txt", "a.txt.bak") && !fits("abc", "ab") && !fits("a?", "a"));
+    }
+
+    #[test]
+    fn hidden_ones_stay_away() {
+        let f = folder(&[("b", HIDDEN, 0, 0), ("ab", 0, 0, 0), ("c", 0, 0, 0)]);
+        assert_eq!(shown(&f, &[0, 1, 2], false, ""), [1, 2]);
+        assert_eq!(shown(&f, &[0, 1, 2], true, "b"), [0, 1]);
+    }
+
+    #[test]
+    fn endings_and_paths() {
+        let mut f = folder(&[("a.TXT", 0, 0, 0), ("b.txt", 0, 0, 0), (".git", 0, 0, 0), ("c.d", DIR, 0, 0)]);
+        f.push(OsStr::new(r"in\here"), OsStr::new("d.png"), 0, 0, 0);
+        assert_eq!((0..5).map(|i| f.ext(i)).collect::<Vec<_>>(), ["txt", "txt", "", "", "png"]);
+        assert_eq!((f.name(4).as_ref(), f.below(4).as_ref()), ("d.png", r"in\here"));
+        assert_eq!(f.path(4), PathBuf::from(r"C:\x\in\here\d.png"));
+    }
+
+    /// Set GROUNDSWELL_TEST_TREE to a folder made for this.
+    #[test]
+    #[ignore = "needs a large folder"]
+    fn reading_is_quick() {
+        let path = PathBuf::from(std::env::var_os("GROUNDSWELL_TEST_TREE").expect("a folder to read"));
+        for _ in 0..4 {
+            let t = Instant::now();
+            let mut first = None;
+            let f = read(&path, |f| {
+                first.get_or_insert((f.items.len(), t.elapsed()));
+                true
+            })
+            .expect("readable");
+            let read = t.elapsed();
+            let o = order(&f, Sort { by: By::Name, down: false });
+            let sorted = t.elapsed() - read;
+            let t = Instant::now();
+            let n = shown(&f, &o, false, "99").len();
+            println!("{} items: first {first:?}, read {read:?}, sorted {sorted:?}, {n} found {:?}", f.items.len(), t.elapsed());
+        }
+        let t = Instant::now();
+        search(&path, "99", false, &AtomicBool::new(false), |f, end| println!("search: {} {end} {:?}", f.items.len(), t.elapsed()));
+    }
+}
