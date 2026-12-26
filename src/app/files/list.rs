@@ -131,7 +131,7 @@ impl Files {
     }
 
     pub fn list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let wide = f32::from(window.viewport_size().width) - self.store.side - BAR - 2. * EDGE;
+        let wide = f32::from(window.viewport_size().width) - self.side_width(window) - BAR - 2. * EDGE;
         self.columns = ((wide / self.cell().0) as usize).max(1);
         // What is left over is shared by all.
         self.cell_width = (wide / self.columns as f32).floor();

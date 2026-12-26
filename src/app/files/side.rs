@@ -31,7 +31,12 @@ impl Files {
         self.target(el, path, cx)
     }
 
-    pub fn side(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// As wide as the owner made it, but never most of a small window.
+    pub fn side_width(&self, window: &Window) -> f32 {
+        self.store.side.min((f32::from(window.viewport_size().width) * 0.32).max(140.))
+    }
+
+    pub fn side(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let head = |t: &'static str| title(t).text_size(pt(11.5)).text_color(ink(FAINT)).px(px(10.)).pt(px(16.)).pb(px(5.));
         let mut all: Vec<AnyElement> = vec![];
         for (i, p) in self.places.iter().enumerate() {
@@ -53,13 +58,13 @@ impl Files {
             let free = div().pl(px(37.)).pr(px(10.)).pb(px(8.)).flex().flex_col().gap(px(5.)).child(note(format!("{} free of {}", kinds::size(d.free), kinds::size(d.total))).text_size(pt(11.)).text_color(ink(FAINT)).truncate()).child(bar);
             all.push(div().flex_none().child(el).child(free).into_any_element());
         }
-        let grip = div().id("side-edge").absolute().right(px(-3.)).top_0().h_full().w(px(7.)).cursor(CursorStyle::ResizeColumn).on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, _| {
-            this.hold = Some(Hold::Edge(3, e.position.x, this.store.side));
+        let grip = div().id("side-edge").absolute().right(px(-3.)).top_0().h_full().w(px(7.)).cursor(CursorStyle::ResizeColumn).on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, _| {
+            this.hold = Some(Hold::Edge(3, e.position.x, this.side_width(window)));
         }));
         div()
             .relative()
             .flex_none()
-            .w(px(self.store.side))
+            .w(px(self.side_width(window)))
             .h_full()
             .border_r_1()
             .border_color(ink(0.05))

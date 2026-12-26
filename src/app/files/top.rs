@@ -18,7 +18,7 @@ impl Files {
 
     pub fn top(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.tab();
-        let wide = f32::from(window.viewport_size().width) - self.store.side;
+        let wide = f32::from(window.viewport_size().width) - self.side_width(window);
         let grid = self.store.grid;
         let find = t.find.as_ref().map(|f| {
             div()

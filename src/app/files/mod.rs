@@ -257,7 +257,7 @@ fn place(typed: &str, here: &Path) -> Option<PathBuf> {
 }
 
 /// With GROUNDSWELL_TIMES set, says how long after the start of the program something was.
-pub fn time(what: impl FnOnce() -> String) {
+fn time(what: impl FnOnce() -> String) {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -1049,7 +1049,7 @@ impl Render for Files {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.let_go(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.let_go(cx)))
             .on_drag_move(cx.listener(Self::leaving))
-            .child(self.side(cx))
+            .child(self.side(window, cx))
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.top(window, cx)).child(div().flex_1().min_h_0().relative().child(list)).child(self.foot(cx)))
             .children(over)
     }
