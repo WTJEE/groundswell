@@ -16,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 /// Where a click on an icon goes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The empty one, in the demo, goes nowhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Target {
     hwnd: isize,
     id: u32,
@@ -32,6 +33,13 @@ pub struct Item {
     pub picture: Option<Pixels>,
     pub target: Target,
     hidden: bool,
+}
+
+impl Item {
+    /// One that belongs to no program, for the demo.
+    pub fn made_up(tip: &str, picture: Pixels) -> Self {
+        Self { key: format!("tray:{tip}"), tip: tip.into(), picture: Some(picture), target: Target::default(), hidden: false }
+    }
 }
 
 struct Tray {
@@ -332,6 +340,9 @@ pub enum Press {
 
 /// Tells a program that its icon was clicked, the way Windows does.
 pub fn press(t: Target, how: Press) {
+    if t.hwnd == 0 {
+        return;
+    }
     const SELECT: u32 = WM_USER;
     let (first, then): (&[u32], u32) = match how {
         Press::Left => (&[WM_LBUTTONDOWN, WM_LBUTTONUP], SELECT),

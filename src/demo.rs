@@ -2,7 +2,7 @@
 
 use crate::hub::Hub;
 use crate::keep::{Pin, Plan, Task};
-use crate::sys::{Pixels, apps, audio, desk, files, media, stats};
+use crate::sys::{Pixels, apps, audio, desk, files, media, stats, tray};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,26 @@ fn cover() -> Pixels {
     Pixels { w: N as u32, h: N as u32, bgra: Arc::new(out) }
 }
 
+/// A disc with a ring cut out of it, for a program that does not exist.
+fn badge(rgb: [u8; 3], hole: f32) -> Pixels {
+    const N: usize = 32;
+    let mut out = Vec::with_capacity(N * N * 4);
+    for i in 0..N * N {
+        let (x, y) = ((i % N) as f32 - 15.5, (i / N) as f32 - 15.5);
+        let far = x.hypot(y);
+        let solid = (15.0 - far).clamp(0., 1.) * (1.0 - (2.2 - (far - hole).abs()).clamp(0., 1.));
+        out.extend([rgb[2], rgb[1], rgb[0], (solid * 255.) as u8]);
+    }
+    Pixels { w: N as u32, h: N as u32, bgra: Arc::new(out) }
+}
+
 pub fn fill(hub: &mut Hub) {
+    let badges = [("Cloud backup", [0x5F, 0xB4, 0xFF], 6.), ("Chat", [0x8B, 0x7C, 0xFF], 9.), ("Headset", [0xE9, 0xEC, 0xF2], 4.), ("Mail", [0xF2, 0xB4, 0x5A], 8.), ("Sync", [0x4F, 0xD1, 0xA5], 5.)];
+    hub.tray = badges.map(|(tip, rgb, hole)| {
+        let p = badge(rgb, hole);
+        let shown = crate::dust::picture(p.w, p.h, p.bgra.to_vec());
+        (tray::Item::made_up(tip, p), shown)
+    }).to_vec();
     hub.clock = [2026, 5, 14, 16, 29, 0];
     let today = hub.today();
     let now = Instant::now();

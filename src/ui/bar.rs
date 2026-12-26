@@ -1,5 +1,6 @@
 //! The bar.
 
+use super::flow::{Mark, Unfold};
 use super::*;
 use crate::hub::{Group, Hub, Panel};
 use crate::sys::{audio, desk::Screen, media};
@@ -61,6 +62,8 @@ struct Deck {
     turn: usize,
     moves: HashMap<String, Move>,
     drawn: Instant,
+    unfold: Unfold,
+    mark: Mark,
 }
 
 /// Where the movements of an icon stand.
@@ -104,7 +107,8 @@ impl Deck {
     fn new(hub: Entity<Hub>, screen: Screen, cx: &mut Context<Self>) -> Self {
         cx.observe(&hub, |_, _, cx| cx.notify()).detach();
         let size = ((screen.all[2] - screen.all[0]) as f32 / screen.scale, (screen.all[3] - screen.top) as f32 / screen.scale);
-        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now() }
+        let unfold = Unfold::new(hub.read(cx).keep.look.tray);
+        Self { hub, screen, size, over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
@@ -302,6 +306,8 @@ pub fn volume_icon(s: &audio::Sound) -> &'static str {
 
 impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (run, running) = self.mark.step();
+        let (shown, unfolding) = self.unfold.step(self.hub.read(cx).keep.look.tray);
         let hub = self.hub.read(cx);
         let (w, h) = self.size;
         let inner = self.inner();
@@ -323,8 +329,17 @@ impl Render for Deck {
                 .when(open(&Panel::Start), |s| s.bg(blue().opacity(0.22)))
                 .hover(|s| s.bg(blue().opacity(0.22)))
                 .active(|s| s.bg(blue().opacity(0.32)))
-                .child(icon("wave", glyph + 4., blue()))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Start, px(0.), cx))),
+                .child(Mark::draw(run, glyph + 4.))
+                .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                    if *on {
+                        this.mark.stir();
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mark.stir();
+                    this.toggle(Panel::Start, px(0.), cx);
+                })),
         );
 
         let s = hub.stats.clone();
@@ -411,8 +426,10 @@ impl Render for Deck {
             this.hub.update(cx, |h, cx| h.set_look(|l| l.tray = !unfolded, cx));
         }));
         let arrow = (!hub.tray.is_empty()).then_some(arrow);
-        let small: Vec<_> = hub.tray.iter().filter(|_| unfolded).cloned().collect();
-        let small = small.into_iter().map(|(item, picture)| {
+        let small: Vec<_> = hub.tray.iter().filter(|_| shown > 0.0).cloned().collect();
+        let (many, each) = (small.len(), inner - 9.);
+        let small = small.into_iter().enumerate().map(|(i, (item, picture))| {
+            let there = Unfold::icon(shown, i, many);
             let (key, target) = (item.key.clone(), item.target);
             div()
                 .id(SharedString::from(item.key))
@@ -425,7 +442,8 @@ impl Render for Deck {
                 .cursor_pointer()
                 .hover(|s| s.bg(ink(0.11)))
                 .active(|s| s.bg(ink(0.17)))
-                .child(super::picture(picture, 0.).size(px(glyph)))
+                .opacity(there)
+                .child(super::picture(picture, 0.).size(px(glyph * (0.55 + 0.45 * there))))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     this.turn += 1;
                     close(&this.hub, cx);
@@ -441,12 +459,17 @@ impl Render for Deck {
                 .on_hover(cx.listener(move |this, on: &bool, window, cx| this.hover(key.clone(), *on, window.mouse_position().x, cx)))
         });
         let small = small.collect::<Vec<_>>();
+        // The icons keep their place beside the clock while the room for them grows.
+        let small = (many > 0).then(|| {
+            let row = div().absolute().right_0().h_full().flex().items_center().gap(px(1.)).children(small);
+            div().relative().flex_none().h_full().w(px(Unfold::width(shown, each * many as f32))).overflow_hidden().child(row).children(unfolding.then(|| Unfold::dust(shown, many, each)))
+        });
 
         // Icons on their way.
         let dt = self.drawn.elapsed().as_secs_f32().min(0.017);
         self.drawn = Instant::now();
         self.moves.retain(|id, _| groups.iter().any(|g| g.id == *id));
-        let mut more = false;
+        let mut more = running || unfolding;
         for g in &groups {
             let mark = match (g.windows.len(), g.front) {
                 (0, _) => 0.0,
