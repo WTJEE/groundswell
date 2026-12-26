@@ -244,6 +244,7 @@ impl Deck {
                 })
                 .size(px(side))
                 .into_any_element(),
+                None if crate::app::symbol(&g.id).is_some() => crate::app::tile(crate::app::symbol(&g.id).unwrap_or_default(), side * size).into_any_element(),
                 None => div().size(px(side)).rounded(px(7.)).bg(ink(0.12)).flex().items_center().justify_center().text_size(pt(12.)).font_weight(FontWeight::BOLD).child(g.name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
             })
             .children(mark.map(|(w, colour)| div().absolute().bottom(px(1.)).left(px((wide - w) / 2.0)).w(px(w)).h(px(2.5)).rounded_full().bg(colour)))
@@ -359,7 +360,7 @@ impl Render for Deck {
                 .child(words(format!("{:.0} GB", s.memory_used)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     close(&this.hub, cx);
-                    this.hub.read(cx).launch("taskmgr", false);
+                    this.hub.read(cx).launch("groundswell:--tasks", false);
                 })),
         );
 
