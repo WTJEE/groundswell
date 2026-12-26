@@ -37,7 +37,8 @@ use windows::core::PCWSTR;
 pub enum Event {
     Windows(apps::Desktop),
     Apps(Vec<apps::App>),
-    Icon(String, icons::Icon),
+    /// For whom, made for which sizes, and the pictures.
+    Icon(String, icons::Sizes, icons::Icon),
     Level(f32),
     Sound(audio::Sound),
     Media(Option<media::Media>),

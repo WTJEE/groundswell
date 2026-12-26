@@ -192,7 +192,7 @@ fn room_ends(r: &RECT) -> i32 {
 
 fn keep(h: isize, r: RECT) {
     // Explorer can be busy for seconds, above all when many programs answer to a new tray.
-    for _ in 0..20 {
+    for i in 0..20 {
         let mut a = room(h);
         unsafe {
             SHAppBarMessage(ABM_NEW, &mut a);
@@ -200,7 +200,9 @@ fn keep(h: isize, r: RECT) {
             SHAppBarMessage(ABM_SETPOS, &mut a);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
-        if room_ends(&r) <= r.top {
+        // Too much room may also be that of another bar, so that is not insisted on for long.
+        let end = room_ends(&r);
+        if end == r.top || end < r.top && i >= 8 {
             return;
         }
     }

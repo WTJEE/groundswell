@@ -105,18 +105,28 @@ pub fn class(hwnd: HWND) -> String {
 
 /// Whether the window belongs on a taskbar.
 pub fn shown(hwnd: HWND) -> bool {
+    cloak(hwnd) == Some(0)
+}
+
+/// Whether Windows itself keeps it out of sight, as it does with those on other desktops.
+pub fn elsewhere(hwnd: HWND) -> bool {
+    cloak(hwnd) == Some(DWM_CLOAKED_SHELL)
+}
+
+/// Who hides a window of a program, or nothing if it is another kind of window.
+fn cloak(hwnd: HWND) -> Option<u32> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
-            return false;
+            return None;
         }
         let style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
         let wanted = style.contains(WS_EX_APPWINDOW);
         if !wanted && (style.contains(WS_EX_TOOLWINDOW) || style.contains(WS_EX_NOACTIVATE) || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
-            return false;
+            return None;
         }
         let mut hidden = 0u32;
         _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut hidden as *mut _ as *mut c_void, 4);
-        hidden == 0 && GetWindowTextLengthW(hwnd) > 0
+        (GetWindowTextLengthW(hwnd) > 0).then_some(hidden)
     }
 }
 
@@ -212,8 +222,10 @@ unsafe extern "system" fn due(_: HWND, _: u32, id: usize, _: u32) {
 }
 
 fn look() {
-    WATCHER.with_borrow_mut(|w| {
-        let Some((watcher, last, tx)) = w else { return };
+    WATCHER.with(|w| {
+        // Windows may deliver the timer while it still answers the look before.
+        let Ok(mut w) = w.try_borrow_mut() else { return };
+        let Some((watcher, last, tx)) = &mut *w else { return };
         let now = watcher.look();
         if now != *last {
             *last = now.clone();

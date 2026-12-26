@@ -6,7 +6,7 @@ use crate::sys::desk;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -64,7 +64,14 @@ pub fn options(w: f32, h: f32, focus: bool) -> WindowOptions {
 /// Moves a window to its place in pixels of the screen and shows it.
 pub fn place(h: HWND, x: i32, y: i32, w: i32, high: i32, focus: bool) {
     unsafe {
-        _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, high, SWP_SHOWWINDOW | SWP_FRAMECHANGED | if focus { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE });
+        let how = SWP_SHOWWINDOW | SWP_FRAMECHANGED | if focus { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOACTIVATE };
+        _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, high, how);
+        // On the way to a screen with another scaling Windows scales it once more. Now that it
+        // is there, it keeps its size.
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_ok() && (r.left, r.top, r.right - r.left, r.bottom - r.top) != (x, y, w, high) {
+            _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, high, how);
+        }
         if focus {
             crate::sys::apps::show(h.0 as isize);
         }
@@ -229,6 +236,15 @@ fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
     let (left, right) = (s.all[0] as f32 + gap - margin, s.all[2] as f32 - gap + margin - w);
     let top = (floor as f32 - h).max(s.all[1] as f32);
     [(x - w / 2.).clamp(left, right.max(left)) as i32, top as i32, w as i32, h as i32]
+}
+
+/// For tests: no taskbar and no dock hears of this window, so none of them moves because of it.
+/// To be called before it is shown.
+pub fn unlisted(h: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize) | WS_EX_TOOLWINDOW.0 as isize);
+    }
 }
 
 /// The handle of a new window, or nothing if nobody wants it any more.

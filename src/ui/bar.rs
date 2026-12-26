@@ -507,9 +507,13 @@ impl Render for Deck {
             .children(s.battery.filter(|_| look.battery).map(|b| words(format!("{:.0}%", b.0 * 100.0), look.status_text())))
             .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.toggle(Panel::Quick, e.position().x, cx)))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
-                let up = f32::from(e.delta.pixel_delta(px(20.)).y);
+                // By how far it turned: a touchpad tells of many tiny steps, and some go sideways.
+                let lines = e.delta.pixel_delta(px(20.)).y / px(20.);
+                if lines == 0. {
+                    return;
+                }
                 this.hub.update(cx, |h, cx| {
-                    h.sound.volume = (h.sound.volume + 0.02 * up.signum()).clamp(0.0, 1.0);
+                    h.sound.volume = (h.sound.volume + 0.02 * lines.clamp(-3., 3.)).clamp(0.0, 1.0);
                     _ = h.audio.send(audio::Do::Volume(h.sound.volume));
                     cx.notify();
                 });
@@ -568,7 +572,8 @@ impl Render for Deck {
         };
         let fit = want.fit();
         let crowded: Vec<Part> = [(Part::Load, look.load && !fit.load), (Part::Song, playing.is_some() && !fit.song), (Part::Tray, fit.small < want.small.0)].into_iter().filter(|p| p.1).map(|p| p.0).collect();
-        let news = editing && crowded != hub.crowded;
+        // Every screen has other room. The editor tells about the one it is on.
+        let news = editing && hub.open.as_ref().is_some_and(|o| o.monitor == self.screen.monitor) && crowded != hub.crowded;
         let message = message.map(|(symbol, text)| {
             self.pill().border_color(blue().opacity(0.45)).px(px(3.)).child(part("message", false).child(symbol).when(fit.words > 0., |d| d.child(words(text, 13.75 * unit).max_w(px(fit.words)).overflow_hidden().text_ellipsis())).on_click(cx.listener(|this, _, _, cx| this.toggle(Panel::Day, px(1e5), cx))))
         });

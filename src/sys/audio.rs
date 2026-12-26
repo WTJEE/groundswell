@@ -97,10 +97,12 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
         let Ok(all) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
         let mut out = grab(&all).ok();
         let mut last = Sound::default();
-        let (mut heard, mut checked, mut listed) = (Instant::now() - Duration::from_secs(9), Instant::now() - Duration::from_secs(9), Instant::now() - Duration::from_secs(99));
+        // Never yet. A moment before the computer started cannot be written down.
+        let (mut heard, mut checked, mut listed): (Option<Instant>, Option<Instant>, Option<Instant>) = (None, None, None);
+        let since = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
         let mut list = vec![];
         loop {
-            let awake = heard.elapsed() < Duration::from_millis(3200);
+            let awake = since(heard) < Duration::from_millis(3200);
             let order = match orders.recv_timeout(Duration::from_millis(if awake { 33 } else { 180 })) {
                 Ok(o) => Some(o),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -129,28 +131,28 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
                             _ = p.SetDefaultEndpoint(id.ptr(), role);
                         }
                     }
-                    listed -= Duration::from_secs(60);
+                    listed = None;
                 }
                 _ => {}
             }
             let level = out.as_ref().and_then(|o| o.meter.GetPeakValue().ok()).unwrap_or(0.0);
             if level > 0.002 {
-                heard = Instant::now();
+                heard = Some(Instant::now());
             }
             if (awake || level > 0.002) && tx.send_blocking(Event::Level(level)).is_err() {
                 return;
             }
-            again |= checked.elapsed() > Duration::from_millis(350);
+            again |= since(checked) > Duration::from_millis(350);
             if !again {
                 continue;
             }
-            checked = Instant::now();
+            checked = Some(Instant::now());
             if current(&all).ok() != out.as_ref().map(|o| o.id.clone()) {
                 out = grab(&all).ok();
-                listed -= Duration::from_secs(60);
+                listed = None;
             }
-            if listed.elapsed() > Duration::from_secs(5) {
-                listed = Instant::now();
+            if since(listed) > Duration::from_secs(5) {
+                listed = Some(Instant::now());
                 list = outputs(&all).unwrap_or_default();
             }
             let now = Sound {

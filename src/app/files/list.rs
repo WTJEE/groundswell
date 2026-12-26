@@ -294,7 +294,8 @@ impl Files {
         } else if e.modifiers.control {
             let (f, off) = (t.folder.clone(), t.picked.has(i).then_some(i));
             t.picked.set(&f, i, true);
-            (t.cursor, t.anchor, t.wait) = (Some(i), Some(i), None);
+            (t.cursor, t.anchor) = (Some(i), Some(i));
+            t.chosen();
             self.off = off;
         } else if !t.picked.has(i) || !on_name {
             t.pick_one(i);
@@ -357,7 +358,7 @@ impl Files {
                     return;
                 }
                 self.off = None;
-                t.wait = None;
+                t.chosen();
                 let lines = span(from.y, to.y, line, n.div_ceil(if grid { columns } else { 1 }));
                 let across = if grid { span(from.x - px(EDGE), to.x - px(EDGE), cell, columns) } else { 0..1 };
                 t.picked = before.clone();

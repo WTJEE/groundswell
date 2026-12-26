@@ -208,10 +208,12 @@ fn group(all: &mut [Proc], windows: &HashMap<u32, Vec<isize>>) {
     }
 }
 
-/// The windows on the desktop by the process they belong to.
+/// The windows on the desktop by the process they belong to. Who has some only on other
+/// desktops is in it, too, with none.
 pub fn windows() -> HashMap<u32, Vec<isize>> {
     unsafe extern "system" fn one(h: HWND, out: LPARAM) -> BOOL {
-        if super::apps::shown(h) {
+        let shown = super::apps::shown(h);
+        if shown || super::apps::elsewhere(h) {
             let out = unsafe { &mut *(out.0 as *mut HashMap<u32, Vec<isize>>) };
             let owner = |h: HWND| {
                 let mut pid = 0;
@@ -225,7 +227,10 @@ pub fn windows() -> HashMap<u32, Vec<isize>> {
             {
                 pid = owner(inner);
             }
-            out.entry(pid).or_default().push(h.0 as isize);
+            let own = out.entry(pid).or_default();
+            if shown {
+                own.push(h.0 as isize);
+            }
         }
         true.into()
     }
@@ -394,11 +399,12 @@ pub fn end(key: Key, name: &str, path: &str) -> Result<(), String> {
     if vital(name, path) || key.pid < 8 {
         return Err("Windows needs it".into());
     }
-    let h = open(key, PROCESS_TERMINATE).map_err(say)?;
+    let h = open(key, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE).map_err(say)?;
     if critical(&h) {
         return Err("Windows needs it".into());
     }
-    unsafe { TerminateProcess(h.0, 1) }.map_err(say)
+    // Windows refuses for one that has just ended by itself. Then all is well.
+    unsafe { TerminateProcess(h.0, 1).or_else(|e| if WaitForSingleObject(h.0, 0) == WAIT_OBJECT_0 { Ok(()) } else { Err(e) }) }.map_err(say)
 }
 
 fn say(e: windows::core::Error) -> String {
@@ -520,6 +526,7 @@ pub fn since(born: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
     fn p(pid: u32, parent: u32, name: &str) -> Proc {
@@ -536,7 +543,22 @@ mod tests {
     fn what_a_program_starts_belongs_to_it() {
         let all = vec![p(10, 4, "explorer.exe"), p(20, 10, "editor.exe"), p(30, 20, "editor.exe"), p(40, 30, "shell.exe"), p(50, 20, "game.exe"), p(60, 50, "helper.exe")];
         // The game has a window, the shell has not.
-        assert_eq!(leads(all, &[20, 30, 50]), [10, 20, 20, 20, 50, 50]);
+        assert_eq!(leads(all.clone(), &[20, 30, 50]), [10, 20, 20, 20, 50, 50]);
+        // Its window may be on another desktop, and then nothing of it is to be seen here.
+        let mut all = all;
+        group(&mut all, &HashMap::from([(20, vec![1]), (50, vec![])]));
+        assert_eq!(all[5].lead.pid, 50);
+    }
+
+    #[test]
+    fn who_ended_already_is_no_trouble() {
+        let mut child = waiting();
+        let mut s = Sampler::new();
+        let key = s.look(&HashMap::new()).iter().find(|p| p.key.pid == child.id()).unwrap().key;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Our handle keeps its number in use, so Windows still finds it.
+        assert_eq!(end(key, "ping.exe", r"C:\ping.exe"), Ok(()));
     }
 
     #[test]
@@ -564,7 +586,7 @@ mod tests {
 
     /// A process of our own that waits.
     fn waiting() -> Child {
-        Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap()
+        Command::new("ping").creation_flags(0x0800_0000).args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap()
     }
 
     #[test]
@@ -595,7 +617,7 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none());
         end(one.key, &one.name, &about.path).unwrap();
         assert!(!child.wait().unwrap().success());
-        assert!(end(one.key, &one.name, &about.path).is_err());
+        assert_eq!(end(one.key, &one.name, &about.path), Ok(()));
     }
 
     #[test]

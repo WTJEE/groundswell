@@ -286,7 +286,7 @@ impl Files {
             Act::SelectAll => {
                 let t = self.tab_mut();
                 let folder = t.folder.clone();
-                t.wait = None;
+                t.chosen();
                 t.rows.shown.clone().iter().for_each(|i| t.picked.set(&folder, *i, true));
             }
             Act::Pin(path) => {
@@ -442,13 +442,13 @@ impl Files {
             self.say("Nothing here is real, so nothing changes".into(), false, cx);
             return false;
         }
-        let (tx, id) = (self.tx.clone(), self.tab().id);
+        let (tx, id) = (self.tx.clone(), (self.tab().id, self.tab().picks));
         let what = job.clone();
         act::start(job, away(), move |done| _ = tx.send_blocking(Word::Done(id, what, done, undoing)));
         true
     }
 
-    pub fn done(&mut self, id: u64, job: Job, done: Done, undoing: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn done(&mut self, (id, picks): (u64, u64), job: Job, done: Done, undoing: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         crate::sys::places::refresh();
         let mut can_undo = None;
         if undoing.is_none() && !done.changes.is_empty() && !matches!(job, Job::Erase(_)) {
@@ -464,7 +464,7 @@ impl Files {
             Job::Copy(..) | Job::NewFolder(_) => done.changes.iter().map(|c| (PathBuf::new(), c.to.clone())).collect(),
             _ => done.changes.iter().map(|c| (c.from.clone(), if c.bin { PathBuf::new() } else { c.to.clone() })).collect(),
         };
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && !t.deep()) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.picks == picks && !t.deep()) {
             let here = fold(&t.path);
             let made: Vec<PathBuf> = done.changes.iter().filter(|c| !c.bin && c.to.parent().is_some_and(|p| fold(p) == here)).map(|c| c.to.clone()).collect();
             t.wait = (!made.is_empty()).then(|| Wish { paths: made, name: matches!(job, Job::NewFolder(_)) && undoing.is_none(), until: Some(Instant::now() + Duration::from_secs(2)) });

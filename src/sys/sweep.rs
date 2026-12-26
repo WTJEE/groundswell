@@ -55,6 +55,8 @@ pub struct Group {
     /// Chosen from the start, because nobody will miss it.
     pub ticked: bool,
     pub kind: Kind,
+    /// Where it is, if that is not where everybody would expect it.
+    pub place: Option<String>,
     pub parts: Vec<Part>,
 }
 
@@ -79,12 +81,31 @@ fn temp() -> PathBuf {
     PathBuf::from(t.to_string_lossy().trim_end_matches('\\'))
 }
 
+/// Set when the program ends. Nothing new is begun then.
+static OVER: AtomicBool = AtomicBool::new(false);
+static CLEANING: Mutex<()> = Mutex::new(());
+
+fn halted(stop: &AtomicBool) -> bool {
+    stop.load(Relaxed) || OVER.load(Relaxed)
+}
+
+/// To be held while something is deleted.
+pub fn at_work() -> Option<std::sync::MutexGuard<'static, ()>> {
+    CLEANING.lock().ok()
+}
+
+/// Waits until what belongs together is gone together. For the end of the program.
+pub fn finish() {
+    OVER.store(true, Relaxed);
+    drop(CLEANING.lock());
+}
+
 /// Everything there is to look at, on this computer or in the folder that stands for it.
 pub fn groups() -> Vec<Group> {
     let get = |id| known(id).unwrap_or_default();
     let (local, low, home, data, windows) = (get(&FOLDERID_LocalAppData), get(&FOLDERID_LocalAppDataLow), get(&FOLDERID_Profile), get(&FOLDERID_ProgramData), get(&FOLDERID_Windows));
     let at = |base: &Path, below: &str| vec![base.join(below)];
-    let moved = |name: &str, usual: PathBuf| std::env::var_os(name).map_or(usual, PathBuf::from);
+    let moved = |name: &str, usual: PathBuf| std::env::var_os(name).map_or(usual, |p| PathBuf::from(p.to_string_lossy().trim_end_matches('\\')));
     let browsers = [
         ("Google Chrome", r"Google\Chrome\User Data", "chrome.exe"),
         ("Microsoft Edge", r"Microsoft\Edge\User Data", "msedge.exe"),
@@ -97,7 +118,7 @@ pub fn groups() -> Vec<Group> {
     let browsers = browsers.chain([part("Firefox", caches(&local.join(r"Mozilla\Firefox\Profiles"), &FIREFOX), EACH, Some("firefox.exe"))]).collect();
     let reports = |base: &Path| ["ReportArchive", "ReportQueue"].map(|n| base.join(r"Microsoft\Windows\WER").join(n)).to_vec();
     let whole = How { whole: true, ..EACH };
-    let g = |id, name, symbol, ticked, about, after, parts| Group { id, name, about, after, symbol, ticked, kind: Kind::Files, parts };
+    let g = |id, name, symbol, ticked, about, after, parts| Group { id, name, about, after, symbol, ticked, kind: Kind::Files, place: None, parts };
     let mut all = vec![
         g("temp", "Temporary files", "clock", true, "Left behind by programs and installers. Only what nobody has touched for a day.", "Programs make new ones when they need them.", vec![part("Temporary files", vec![temp()], How { old: true, ..whole }, None)]),
         g("windows-temp", "Temporary files of Windows", "windows", true, "The same, from Windows and its services.", "Programs make new ones when they need them.", vec![part("Temporary files of Windows", at(&windows, "Temp"), How { old: true, ..whole }, None)]),
@@ -132,6 +153,11 @@ pub fn groups() -> Vec<Group> {
         Group { kind: Kind::Bin, ..g("bin", "Recycle Bin", "trash", false, "What you deleted and could still get back.", "It cannot be brought back.", vec![part("Recycle Bin", vec![], EACH, None)]) },
         Group { kind: Kind::Shown, ..g("updates", "Left by Windows Update", "download", false, "Installers of updates, and the Windows before the last big one.", "Windows cleans this itself, in its Storage settings.", vec![part("Installers", at(&windows, r"SoftwareDistribution\Download"), EACH, None), part("The Windows before", vec![windows.with_file_name("Windows.old")], EACH, None)]) },
     ];
+    // Someone who has temporary files elsewhere may keep other things there, too.
+    let really = |p: &Path| std::fs::canonicalize(p).ok();
+    if really(&temp()) != really(&local.join("Temp")) {
+        (all[0].ticked, all[0].place) = (false, Some(temp().to_string_lossy().to_string()));
+    }
     if let Some(only) = safe::only() {
         for g in &mut all {
             for (i, p) in g.parts.iter_mut().enumerate() {
@@ -151,6 +177,8 @@ pub enum State {
     /// Its program is running.
     Busy,
     Denied,
+    /// Someone stopped before all of it was seen.
+    Cut,
 }
 
 /// What was found of a part, growing while it is looked at.
@@ -181,7 +209,7 @@ impl Count {
     }
 
     pub fn state(&self) -> State {
-        [State::Waiting, State::Looking, State::Ready, State::Busy, State::Denied][self.state.load(Relaxed) as usize]
+        [State::Waiting, State::Looking, State::Ready, State::Busy, State::Denied, State::Cut][self.state.load(Relaxed) as usize]
     }
 
     fn set(&self, s: State) {
@@ -199,11 +227,12 @@ pub fn counts(of: &[Group]) -> Counts {
 /// A day, in Windows' time.
 const DAY: i64 = 24 * 3600 * 10_000_000;
 
-/// Tells `f` everything below a folder, and in which folder it is. Never goes into links.
-fn walk(folder: Vec<u16>, stop: &AtomicBool, f: &mut impl FnMut(&[u16], &Entry)) -> Result<(), u32> {
-    let (mut todo, mut room, mut first) = (vec![folder], disk::room(), true);
+/// Tells `f` everything below a folder, and in which folder it is. Never goes into links. Says
+/// whether Windows let us look into every folder.
+fn walk(folder: Vec<u16>, stop: &AtomicBool, f: &mut impl FnMut(&[u16], &Entry)) -> Result<bool, u32> {
+    let (mut todo, mut room, mut first, mut whole) = (vec![folder], disk::room(), true, true);
     while let Some(at) = todo.pop() {
-        if stop.load(Relaxed) {
+        if halted(stop) {
             break;
         }
         let read = disk::list(&at, &mut room, |e| {
@@ -212,11 +241,12 @@ fn walk(folder: Vec<u16>, stop: &AtomicBool, f: &mut impl FnMut(&[u16], &Entry))
                 todo.push(disk::below(&at, e.name));
             }
         });
+        whole &= read.is_ok();
         if std::mem::take(&mut first) {
             read?;
         }
     }
-    Ok(())
+    Ok(whole)
 }
 
 /// Something that goes as one.
@@ -255,7 +285,7 @@ fn units(root: &Path, how: How) -> Result<Vec<Unit>, u32> {
 
 /// Looks at everything at once and counts.
 pub fn look(groups: &[Group], counts: &Counts, stop: &AtomicBool) {
-    let running = procs::names();
+    let (running, rules, only, windows) = (procs::names(), Rules::of_this_computer(), safe::only(), known(&FOLDERID_Windows).map(|w| w.join("Temp")));
     let all: Vec<(&Group, &Part, &Count)> = groups.iter().zip(counts.iter()).flat_map(|(g, c)| g.parts.iter().zip(c).map(move |(p, c)| (g, p, c))).collect();
     all.par_iter().for_each(|(g, p, c)| {
         c.set(State::Looking);
@@ -265,9 +295,12 @@ pub fn look(groups: &[Group], counts: &Counts, stop: &AtomicBool) {
             c.files.store(files, Relaxed);
             return c.set(State::Ready);
         }
-        let denied = p.roots.iter().any(|root| measure(root, p.how, c, stop).is_err_and(|e| e == 5));
+        // What will not be cleaned is not promised either.
+        let may = |root: &Path| g.kind == Kind::Shown || Fence::new(&rules, root, windows.as_deref(), only.as_deref()).is_ok_and(|_| true);
+        let shut = |root: &Path| Fence::new(&rules, root, windows.as_deref(), only.as_deref()).is_err_and(|w| w == Why::Denied);
+        let denied = p.roots.iter().any(|root| shut(root) || may(root) && measure(root, p.how, c, stop).is_err_and(|e| e == 5));
         let busy = p.user.is_some_and(|u| running.contains(u));
-        c.set(if busy { State::Busy } else if denied && c.files() == 0 { State::Denied } else { State::Ready });
+        c.set(if halted(stop) { State::Cut } else if busy { State::Busy } else if denied && c.files() == 0 { State::Denied } else { State::Ready });
     });
 }
 
@@ -281,7 +314,7 @@ fn measure(root: &Path, how: How, c: &Count, stop: &AtomicBool) -> Result<(), u3
         // Whatever could be read can go at once. Something with a time has to be complete first.
         let live = u.folder && !how.old;
         if u.folder {
-            _ = walk(u.path.clone(), stop, &mut |_, e| {
+            let whole = walk(u.path.clone(), stop, &mut |_, e| {
                 newest = newest.max(e.newest);
                 if !e.folder && !e.link {
                     size += e.size;
@@ -292,8 +325,16 @@ fn measure(root: &Path, how: How, c: &Count, stop: &AtomicBool) -> Result<(), u3
                     }
                 }
             });
+            // It stays when it is cleaned, too: nobody knows what is in the part that is closed.
+            if (how.whole || how.old) && whole != Ok(true) {
+                if live {
+                    c.size.fetch_sub(size, Relaxed);
+                    c.files.fetch_sub(files, Relaxed);
+                }
+                return;
+            }
         }
-        if live || how.old && newest > limit || stop.load(Relaxed) {
+        if live || how.old && newest > limit || halted(stop) {
         } else if !how.names.is_empty() && safe::in_use(&u.path) {
             c.used.fetch_add(size, Relaxed);
         } else {
@@ -326,10 +367,13 @@ impl Done {
     }
 }
 
-/// Deletes what is in these groups, by their place in `groups`. Checks everything again.
-pub fn clean(groups: &[Group], chosen: &[usize], done: &Done, stop: &AtomicBool) {
+/// Deletes what is in these parts, each by the place of its group and its own. Checks
+/// everything again.
+pub fn clean(groups: &[Group], chosen: &[(usize, usize)], done: &Done, stop: &AtomicBool) {
+    let _held = at_work();
     let (rules, only, running) = (Rules::of_this_computer(), safe::only(), procs::names());
-    for p in chosen.iter().filter_map(|i| groups.get(*i)).filter(|g| g.kind == Kind::Files || g.kind == Kind::Bin && only.is_some()).flat_map(|g| &g.parts) {
+    let parts = chosen.iter().filter_map(|(g, p)| groups.get(*g).filter(|g| g.kind == Kind::Files || g.kind == Kind::Bin && only.is_some())?.parts.get(*p));
+    for p in parts {
         if p.user.is_some_and(|u| running.contains(u)) {
             if p.roots.iter().any(|r| r.is_dir())
                 && let Ok(mut b) = done.busy.lock()
@@ -353,7 +397,7 @@ fn sweep(rules: &Rules, only: Option<&Path>, root: &Path, how: How, done: &Done,
     let limit = disk::now() - DAY;
     let Ok(units) = units(root, how) else { return done.stay(Why::Denied, 1) };
     units.par_iter().for_each(|u| {
-        if stop.load(Relaxed) {
+        if halted(stop) {
             return;
         }
         let (mut files, mut folders, mut newest) = (vec![], vec![], u.newest);
@@ -370,13 +414,13 @@ fn sweep(rules: &Rules, only: Option<&Path>, root: &Path, how: How, done: &Done,
                     (false, _) => files.push((disk::below(at, e.name), e.size)),
                 }
             });
-            if read.is_err() {
-                return done.stay(Why::Denied, 1);
+            if read.is_err() || (how.whole || how.old) && read != Ok(true) {
+                return done.stay(Why::Denied, files.len().max(1) as u64);
             }
         } else {
             files.push((u.path.clone(), u.size));
         }
-        if stop.load(Relaxed) || how.old && newest > limit {
+        if halted(stop) || how.old && newest > limit {
             return;
         }
         // A running program does not hold its own files open, but Windows knows it uses them.
@@ -386,7 +430,7 @@ fn sweep(rules: &Rules, only: Option<&Path>, root: &Path, how: How, done: &Done,
         }
         for (f, size) in &files {
             // What belongs together is not left in pieces by stopping.
-            if !how.whole && stop.load(Relaxed) {
+            if !how.whole && halted(stop) {
                 return;
             }
             match fence.take(f).and_then(|t| t.delete()) {
@@ -409,6 +453,7 @@ mod tests {
     use super::super::safe::tests::{Yard, junction};
     use super::*;
     use std::fs;
+    use std::os::windows::process::CommandExt;
     use std::time::{Duration, SystemTime};
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::Storage::FileSystem::*;
@@ -418,7 +463,10 @@ mod tests {
         let t = (disk::now() - 3 * DAY) as u64;
         let t = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
         let h = disk::open(&disk::verbatim(p), FILE_WRITE_ATTRIBUTES.0, disk::SHARED).unwrap();
-        unsafe { SetFileTime(h.0, Some(&t), Some(&t), Some(&t)).unwrap() };
+        // Windows remembers a fourth time, of the last change of any kind.
+        let t = ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64;
+        let all = FILE_BASIC_INFO { CreationTime: t, LastAccessTime: t, LastWriteTime: t, ChangeTime: t, FileAttributes: 0 };
+        unsafe { SetFileInformationByHandle(h.0, FileBasicInfo, &all as *const _ as *const _, size_of_val(&all) as u32).unwrap() };
     }
 
     fn run(y: &Yard, root: &Path, how: How) -> (u64, u64, BTreeMap<Why, u64>) {
@@ -466,6 +514,22 @@ mod tests {
     }
 
     #[test]
+    fn what_was_just_moved_here_is_not_old() {
+        let y = Yard::new("moved");
+        let from = y.file(r"else\book.txt");
+        age(&from);
+        fs::create_dir_all(y.0.join("t")).unwrap();
+        let to = y.0.join(r"t\book.txt");
+        fs::rename(&from, &to).unwrap();
+        // Its own times still say that it is old.
+        assert!(fs::metadata(&to).unwrap().modified().unwrap().elapsed().unwrap() > Duration::from_secs(2 * 86400));
+        let how = How { old: true, whole: true, ..EACH };
+        assert_eq!(found(&y.0.join("t"), how), (0, 0));
+        run(&y, &y.0.join("t"), how);
+        assert!(to.exists());
+    }
+
+    #[test]
     fn one_file_in_use_keeps_what_belongs_to_it() {
         let y = Yard::new("whole");
         let used = y.file(r"p\one\1.0\used");
@@ -490,7 +554,7 @@ mod tests {
         let data = y.file(r"t\app\data");
         let exe = y.0.join(r"t\app\wait.exe");
         fs::copy(known(&FOLDERID_System).unwrap().join("ping.exe"), &exe).unwrap();
-        let mut child = std::process::Command::new(&exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut child = std::process::Command::new(&exe).creation_flags(0x0800_0000).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let (_, files, stayed) = run(&y, &y.0.join("t"), How { whole: true, ..EACH });
         child.kill().unwrap();
         child.wait().unwrap();

@@ -45,6 +45,11 @@ impl Sweep {
     fn chosen(&self) -> Vec<usize> {
         (0..self.groups.len()).filter(|i| self.ticks[*i] && self.groups[*i].kind == Kind::Files && self.size(*i) > 0).collect()
     }
+
+    /// The parts of a group that were looked at to the end and can go.
+    fn ready(&self, i: usize) -> impl Iterator<Item = (usize, usize)> {
+        self.counts.get(i).into_iter().flat_map(|c| c.iter().enumerate()).filter(|(_, c)| c.state() == State::Ready && c.size() > 0).map(move |(p, _)| (i, p))
+    }
 }
 
 /// The reasons in whole sentences.
@@ -102,7 +107,7 @@ impl Clean {
         .detach();
     }
 
-    pub fn clean(&mut self, which: Vec<usize>, cx: &mut Cx) {
+    pub fn clean(&mut self, which: Vec<(usize, usize)>, cx: &mut Cx) {
         self.ask = None;
         if self.demo || self.sweep.cleaning.is_some() || self.sweep.looking.is_some() {
             return cx.notify();
@@ -113,21 +118,34 @@ impl Clean {
         cx.notify();
         let groups = self.sweep.groups.clone();
         let all = done.clone();
-        let over = work("clean", move || sweep::clean(&groups, &which, &all, &stop));
+        let over = work("clean", move || {
+            sweep::clean(&groups, &which, &all, &stop);
+            None
+        });
         self.wait(over, done, cx);
     }
 
     /// Shows how far it is until it is over, and then what became of it.
-    fn wait<T: Send + 'static>(&mut self, over: async_channel::Receiver<T>, done: Arc<Done>, cx: &mut Cx) {
+    /// If the bin has got fuller than what was agreed to, it asks again.
+    fn wait(&mut self, over: async_channel::Receiver<Option<(u64, u64)>>, done: Arc<Done>, cx: &mut Cx) {
         cx.spawn(async move |this, cx| {
-            while over.try_recv().is_err_and(|e| e.is_empty()) {
+            let fuller = loop {
+                match over.try_recv() {
+                    Ok(f) => break f,
+                    Err(e) if !e.is_empty() => break None,
+                    _ => {}
+                }
                 cx.background_executor().timer(BEAT).await;
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
                     return;
                 }
-            }
+            };
             _ = this.update(cx, |this, cx| {
                 this.sweep.cleaning = None;
+                if let Some((size, n)) = fuller {
+                    this.ask = Some(Ask::Bin(size, n, true));
+                    return cx.notify();
+                }
                 this.sweep.result = Some(Outcome { freed: done.freed.load(Relaxed), files: done.files.load(Relaxed), notes: notes(&done) });
                 this.sweep.scroll.set_offset(point(px(0.), px(0.)));
                 this.look_at_drives(cx);
@@ -138,34 +156,65 @@ impl Clean {
     }
 
     pub fn empty_bin(&mut self, cx: &mut Cx) {
-        let Some(Ask::Bin(size, n)) = self.ask.take() else { return };
+        let Some(Ask::Bin(size, n, _)) = self.ask.take() else { return };
         if self.demo || self.sweep.cleaning.is_some() {
             return cx.notify();
         }
         // The bin for tests is a folder like the others.
         if safe::only().is_some() {
             let bin = self.sweep.groups.iter().position(|g| g.kind == Kind::Bin);
-            return self.clean(bin.into_iter().collect(), cx);
+            return self.clean(bin.into_iter().flat_map(|i| self.sweep.ready(i)).collect(), cx);
         }
         let (done, stop): (Arc<Done>, Stop) = Default::default();
         self.sweep.cleaning = Some((done.clone(), stop));
         self.sweep.result = None;
         cx.notify();
         let all = done.clone();
-        let over = work("bin", move || match bin::empty() {
-            Ok(()) => {
-                // What is left in it did not go.
-                let left = bin::holds();
-                all.freed.store(size.saturating_sub(left.0), Relaxed);
-                all.files.store(n.saturating_sub(left.1), Relaxed);
+        let over = work("bin", move || {
+            let _held = sweep::at_work();
+            let now = bin::holds();
+            if now.0 > size || now.1 > n {
+                return Some(now);
             }
-            Err(why) => {
-                if let Ok(mut s) = all.stayed.lock() {
-                    s.insert(why, n.max(1));
+            match bin::empty() {
+                Ok(()) => {
+                    // What is left in it did not go.
+                    let left = bin::holds();
+                    all.freed.store(now.0.saturating_sub(left.0), Relaxed);
+                    all.files.store(now.1.saturating_sub(left.1), Relaxed);
+                }
+                Err(why) => {
+                    if let Ok(mut s) = all.stayed.lock() {
+                        s.insert(why, now.1.max(1));
+                    }
                 }
             }
+            None
         });
         self.wait(over, done, cx);
+    }
+
+    /// Asks about what is in the bin now, not about what was in it a while ago.
+    fn ask_bin(&mut self, size: u64, n: u64, cx: &mut Cx) {
+        if self.demo || safe::only().is_some() {
+            self.ask = Some(Ask::Bin(size, n, false));
+            return cx.notify();
+        }
+        let holds = work("bin", bin::holds);
+        cx.spawn(async move |this, cx| {
+            let Ok((size, n)) = holds.recv().await else { return };
+            _ = this.update(cx, |this, cx| {
+                if this.page == 0 && this.ask.is_none() && this.sweep.cleaning.is_none() {
+                    if n > 0 {
+                        this.ask = Some(Ask::Bin(size, n, false));
+                    } else {
+                        this.look(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn sweeping(&mut self, cx: &mut Cx) -> AnyElement {
@@ -227,7 +276,8 @@ impl Clean {
         } else {
             chip("clean", format!("Clean {}", bytes(size)), true)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ask = Some(Ask::Groups(chosen.clone(), size));
+                    let parts = chosen.iter().flat_map(|i| this.sweep.ready(*i)).collect();
+                    this.ask = Some(Ask::Groups(parts, size));
                     cx.notify();
                 }))
                 .into_any_element()
@@ -243,10 +293,13 @@ impl Clean {
         let denied = size == 0 && states.contains(&State::Denied);
         let idle = s.looking.is_none() && s.cleaning.is_none();
         let used: u64 = s.counts[i].iter().map(|c| c.used()).sum();
+        let cut = states.contains(&State::Cut);
         let busy: Vec<&str> = g.parts.iter().zip(&states).filter(|(_, s)| **s == State::Busy).map(|(p, _)| p.name.as_str()).collect();
         let able = g.kind == Kind::Files && size > 0;
         let aside = if denied {
             Some("Needs an administrator".to_string())
+        } else if cut {
+            Some("Not looked at to the end".to_string())
         } else if !busy.is_empty() && s.counts[i].iter().any(|c| c.state() == State::Busy && c.size() > 0) {
             Some(format!("{} running, stays", busy.join(", ")))
         } else if used > 0 {
@@ -267,8 +320,7 @@ impl Clean {
                 let n = s.files(i);
                 Some(chip(("empty", i), "Empty", false).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.ask = Some(Ask::Bin(size, n));
-                    cx.notify();
+                    this.ask_bin(size, n, cx);
                 })))
             }
             Kind::Shown => Some(chip(("settings", i), "Storage settings", false).on_click(cx.listener(|this, _, _, cx| {
@@ -280,7 +332,7 @@ impl Clean {
             _ => None,
         };
         let dim = size == 0 && !looking;
-        let number = div().w(px(84.)).flex_none().text_right().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(ink(if dim { 0.36 } else { TEXT })).child(if denied { "Unknown".to_string() } else if dim { "Nothing".to_string() } else { bytes(size) });
+        let number = div().w(px(84.)).flex_none().text_right().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(ink(if dim { 0.36 } else { TEXT })).child(if denied || cut && dim { "Unknown".to_string() } else if dim { "Nothing".to_string() } else { bytes(size) });
         let line = div()
             .id(("group", i))
             .px(px(6.))
@@ -291,7 +343,7 @@ impl Clean {
             .cursor_pointer()
             .child(left)
             .child(icon(g.symbol, 19., if dim { ink(0.36) } else { blue() }))
-            .child(div().flex_1().min_w_0().pl(px(6.)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(ink(if dim { SOFT } else { TEXT })).child(g.name)).child(note(g.about).truncate().text_color(ink(if dim { 0.38 } else { SOFT }))))
+            .child(div().flex_1().min_w_0().pl(px(6.)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(ink(if dim { SOFT } else { TEXT })).child(g.name)).child(note(g.place.as_ref().map_or_else(|| g.about.to_string(), |p| format!("{p}. Not the usual place, so look before you choose it."))).truncate().text_color(ink(if dim { 0.38 } else { SOFT }))))
             .children(aside.map(|a| note(a).flex_none().max_w(px(230.)).truncate().text_color(ink(FAINT))))
             .children(action)
             .child(number)
@@ -309,6 +361,7 @@ impl Clean {
                     State::Looking => "Looking".into(),
                     State::Busy if c.size() > 0 => format!("{}, but it is running", bytes(c.size())),
                     State::Denied => "Needs an administrator".into(),
+                    State::Cut => "Not looked at to the end, stays".into(),
                     _ if c.size() == 0 && c.used() == 0 => "Nothing".into(),
                     _ if c.used() > 0 => format!("{}, and {} in use", bytes(c.size()), bytes(c.used())),
                     _ => format!("{} in {}", bytes(c.size()), files(c.files())),

@@ -110,11 +110,7 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
         if away() {
             let h = cx.update(|cx| sheet::settle(window, true, cx));
             if let Some(h) = h {
-                unsafe {
-                    // On no bar and in no list of windows: the person must not see it at all.
-                    let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize) | WS_EX_TOOLWINDOW.0 as isize);
-                }
+                sheet::unlisted(h);
                 unsafe { _ = SetWindowPos(h, None, -9000, 100, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) };
             }
         }

@@ -1061,6 +1061,11 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    /// GPUI put a frame off, or another one is due.
+    fn schedule_frame(&self) {
+        crate::calm::wake();
+    }
+
     fn draw(&self, scene: &Scene) {
         crate::calm::wake();
         self.state

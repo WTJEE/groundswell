@@ -87,9 +87,6 @@ fn of_the_screen(from: Option<&str>, more: bool) -> bool {
 
 /// None if someone else holds the clipboard at the moment.
 fn read(hwnd: HWND, from: Option<&str>) -> Option<Option<Found>> {
-    if has(format("ExcludeClipboardContentFromMonitorProcessing")) || has(format("Clipboard Viewer Ignore")) {
-        return Some(None);
-    }
     let (png, dib, dib5, text) = (format("PNG"), CF_DIB.0 as u32, CF_DIBV5.0 as u32, CF_UNICODETEXT.0 as u32);
     let more = has(text) || has(CF_HDROP.0 as u32) || has(format("HTML Format")) || has(format("Rich Text Format"));
     let picture = super::shots::on() && !has(format(OWN)) && (has(png) || has(dib) || has(dib5)) && of_the_screen(from, more);
@@ -98,8 +95,11 @@ fn read(hwnd: HWND, from: Option<&str>) -> Option<Option<Found>> {
     }
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;
+        // Only now nobody can put something else there between the question and the answer.
+        // What cannot be read counts as a no.
         let history = format("CanIncludeInClipboardHistory");
-        let secret = has(history) && data::<u32>(history, 1).is_some_and(|v| v.first() == Some(&0));
+        let refused = has(history) && data::<u32>(history, 1).is_none_or(|v| v.first().is_none_or(|n| *n == 0));
+        let secret = refused || has(format("ExcludeClipboardContentFromMonitorProcessing")) || has(format("Clipboard Viewer Ignore"));
         let found = if secret {
             None
         } else if picture {

@@ -49,7 +49,7 @@ pub enum Word {
     Places(Vec<Place>),
     Drives(Vec<Drive>),
     Picture(Whose, Picture),
-    Done(u64, Job, Done, Option<usize>),
+    Done((u64, u64), Job, Done, Option<usize>),
     /// Finds of a search after files were changed.
     Mended(u64, u64, Arc<Folder>, Rows),
     /// The pinned folders that were written, and those that all windows have together.
@@ -138,6 +138,8 @@ pub struct Tab {
     /// Where to be once the folder is there.
     top: Option<Pixels>,
     wait: Option<Wish>,
+    /// Counts the selections, so that work that began before the last one leaves it alone.
+    picks: u64,
     find: Option<Find>,
 }
 
@@ -158,8 +160,14 @@ impl Tab {
         Step { path: self.path.clone(), top: self.scroll.0.borrow().base_handle.offset().y, cursor: self.cursor.filter(|i| (*i as usize) < self.folder.items.len()).map(|i| self.folder.path(i as usize)) }
     }
 
-    fn pick_none(&mut self) {
+    /// Somebody selects something, so nothing else is to be selected any more.
+    fn chosen(&mut self) {
         self.wait = None;
+        self.picks += 1;
+    }
+
+    fn pick_none(&mut self) {
+        self.chosen();
         self.picked.clear();
     }
 
@@ -173,7 +181,7 @@ impl Tab {
     /// Selects from where the selection began to this row.
     fn pick_to(&mut self, row: usize, add: bool) {
         let from = self.anchor.and_then(|a| self.row_of(a)).unwrap_or(row);
-        self.wait = None;
+        self.chosen();
         if !add {
             self.picked.clear();
         }
@@ -483,6 +491,7 @@ impl Files {
             forward: vec![],
             top: None,
             wait: None,
+            picks: 0,
             find: None,
         };
         let at = (self.now + 1).min(self.tabs.len());
@@ -1119,7 +1128,7 @@ impl Files {
             t.pick_to(next, false);
         } else if m.control {
             t.cursor = Some(item);
-            t.wait = None;
+            t.chosen();
         } else {
             t.pick_one(item);
         }
