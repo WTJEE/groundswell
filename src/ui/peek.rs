@@ -1,14 +1,10 @@
 //! The windows of a program, seen before they are opened.
 
+use super::live::{self, Thumb, Thumbs};
 use super::*;
 use crate::hub::{Group, Hub, Panel};
 use crate::sys::apps::Win;
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::ffi::c_void;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::*;
 
 const EDGE: f32 = 8.0;
 const CARD: (f32, f32) = (216.0, 158.0);
@@ -19,86 +15,53 @@ const LIST: f32 = 300.0;
 const MOST: usize = 5;
 const ROWS: usize = 12;
 
-/// A live picture of another window, drawn by Windows on top of this one.
-struct Thumb {
-    id: isize,
-    /// Where it is drawn now, in pixels.
-    at: Cell<[i32; 4]>,
-}
-
-impl Thumb {
-    fn new(on: HWND, of: isize) -> Option<Rc<Self>> {
-        let id = unsafe { DwmRegisterThumbnail(on, HWND(of as *mut c_void)) }.ok()?;
-        Some(Rc::new(Self { id, at: Cell::default() }))
-    }
-
-    /// Fits it into the middle of an area, keeping its shape.
-    fn place(&self, b: Bounds<Pixels>, scale: f32) {
-        let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| f32::from(v) * scale);
-        unsafe {
-            let Ok(full) = DwmQueryThumbnailSourceSize(self.id) else { return };
-            let (fw, fh) = (full.cx.max(1) as f32, full.cy.max(1) as f32);
-            let k = (w / fw).min(h / fh).min(1.0);
-            let (l, t) = (x + (w - fw * k) / 2.0, y + (h - fh * k) / 2.0);
-            let at = [l, t, l + fw * k, t + fh * k].map(|v| v.round() as i32);
-            if self.at.replace(at) == at {
-                return;
-            }
-            let how = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
-                rcDestination: RECT { left: at[0], top: at[1], right: at[2], bottom: at[3] },
-                fVisible: true.into(),
-                ..Default::default()
-            };
-            _ = DwmUpdateThumbnailProperties(self.id, &how);
-        }
-    }
-}
-
-impl Drop for Thumb {
-    fn drop(&mut self) {
-        unsafe { _ = DwmUnregisterThumbnail(self.id) };
-    }
-}
-
 pub struct Peek {
     hub: Entity<Hub>,
     id: String,
-    thumbs: RefCell<HashMap<isize, Option<Rc<Thumb>>>>,
+    /// The program as it was when the window for it got its size.
+    group: Option<Group>,
+    thumbs: Thumbs,
+}
+
+/// How many cards fit beside each other on this screen.
+fn most(hub: &Hub) -> usize {
+    (((hub.screen.0 - 20.0 - EDGE) / (CARD.0 + EDGE)) as usize).clamp(1, MOST)
 }
 
 pub fn size(hub: &Hub, id: &str) -> (f32, f32) {
     let group = hub.group(id);
     match group.as_ref().map_or(0, |g| g.windows.len()) {
         0 => ((group.map_or(0, |g| g.name.chars().count()) as f32 * 8.0 * f32::from(pt(1.)) + 34.0).clamp(60.0, 380.0), 36.0),
-        n if n <= MOST => (n as f32 * (CARD.0 + EDGE) + EDGE, CARD.1 + EDGE * 2.0),
+        n if n <= most(hub) => (n as f32 * (CARD.0 + EDGE) + EDGE, CARD.1 + EDGE * 2.0),
         n => (LIST, n.min(ROWS) as f32 * ROW + EDGE * 2.0),
     }
 }
 
 impl Peek {
     pub fn new(hub: Entity<Hub>, id: String, _: &mut Window, cx: &mut Context<Self>) -> Self {
-        let had = hub.read(cx).group(&id).is_some_and(|g| !g.windows.is_empty());
+        let group = hub.read(cx).group(&id);
+        let had = group.as_ref().is_some_and(|g| !g.windows.is_empty());
         cx.observe(&hub, move |this, hub, cx| {
-            let windows = hub.read(cx).group(&this.id).map(|g| g.windows).unwrap_or_default();
-            this.thumbs.borrow_mut().retain(|h, _| windows.iter().any(|w| w.hwnd == *h));
-            if had && windows.is_empty() && sheet::is_open(&hub, &Panel::Peek(this.id.clone()), cx) {
-                close(&this.hub, cx);
+            let now = hub.read(cx).group(&this.id);
+            let count = |g: &Option<Group>| g.as_ref().map_or(0, |g| g.windows.len());
+            if had && count(&now) == 0 && sheet::is_open(&hub, &Panel::Peek(this.id.clone()), cx) {
+                return close(&this.hub, cx);
             }
-            cx.notify();
+            // One window more or less needs more room or less, and gets a preview of its own.
+            if count(&now) == count(&this.group) || hub.read(cx).demo {
+                this.group = now;
+                this.thumbs.keep(this.group.as_ref().map_or(&[], |g| &g.windows));
+                cx.notify();
+            }
         })
         .detach();
-        Self { hub, id, thumbs: RefCell::default() }
+        live::follow(cx, |this: &Self| &this.thumbs);
+        Self { hub, id, group, thumbs: Thumbs::default() }
     }
 
-    /// A picture of the window if Windows gives one. Minimized windows have none.
+    /// A picture of the window if Windows gives one.
     fn thumb(&self, w: &Win, window: &Window, cx: &App) -> Option<Rc<Thumb>> {
-        if w.minimized || self.hub.read(cx).demo {
-            self.thumbs.borrow_mut().remove(&w.hwnd);
-            return None;
-        }
-        let own = sheet::hwnd(window)?;
-        self.thumbs.borrow_mut().entry(w.hwnd).or_insert_with(|| Thumb::new(own, w.hwnd)).clone()
+        if self.hub.read(cx).demo { None } else { self.thumbs.of(w, window) }
     }
 
     /// Clicks that mean the same on a card and on a line of the list.
@@ -116,7 +79,7 @@ impl Peek {
     /// Picture, title and close button.
     fn head(&self, g: &Group, w: &Win, cx: &mut Context<Self>) -> Div {
         let hwnd = w.hwnd;
-        let small = self.hub.read(cx).icon(&g.id, g.open.as_deref()).map(|p| img(p.0).size(px(16.)).flex_none());
+        let small = self.hub.read(cx).icon(&g.id, g.open.as_deref()).map(|p| img(p.0).size(px(16.)).flex_none().into_any_element()).or_else(|| Some(crate::app::tile(crate::app::symbol(&g.id)?, 16.).into_any_element()));
         div()
             .w_full()
             .h(px(HEAD))
@@ -135,9 +98,9 @@ impl Peek {
 
     fn card(&self, g: &Group, w: &Win, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let view = match self.thumb(w, window, cx) {
-            Some(t) => canvas(|_, _, _| (), move |b, _, window, _| t.place(b, window.scale_factor())).size_full().into_any_element(),
+            Some(t) => canvas(|_, _, _| (), move |b, _, window, _| t.place(b, window.scale_factor(), sheet::seen())).size_full().into_any_element(),
             None => {
-                let big = self.hub.read(cx).icon(&g.id, g.open.as_deref()).map(|p| img(p.1).size(px(40.)));
+                let big = self.hub.read(cx).icon(&g.id, g.open.as_deref()).map(|p| img(p.1).size(px(40.)).into_any_element()).or_else(|| Some(crate::app::tile(crate::app::symbol(&g.id)?, 40.).into_any_element()));
                 div().size_full().flex().items_center().justify_center().rounded(px(8.)).bg(ink(0.04)).children(big).into_any_element()
             }
         };
@@ -150,10 +113,10 @@ impl Peek {
 impl Render for Peek {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = div().id("peek").size_full().flex().text_color(ink(TEXT));
-        let Some(g) = self.hub.read(cx).group(&self.id) else { return base };
+        let Some(g) = self.group.clone() else { return base };
         match g.windows.len() {
             0 => base.items_center().justify_center().px(px(12.)).child(div().truncate().text_size(pt(13.)).child(g.name)),
-            n if n <= MOST => {
+            n if n <= most(self.hub.read(cx)) => {
                 let cards = g.windows.iter().map(|w| self.card(&g, w, window, cx)).collect::<Vec<_>>();
                 base.p(px(EDGE)).gap(px(EDGE)).children(cards)
             }

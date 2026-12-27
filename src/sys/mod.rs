@@ -14,9 +14,11 @@ pub mod disk;
 pub mod doors;
 pub mod drag;
 pub mod files;
+pub mod filter;
 pub mod find;
 pub mod folder;
 pub mod icons;
+pub mod inside;
 pub mod keys;
 pub mod load;
 pub mod mail;
@@ -30,7 +32,9 @@ pub mod shots;
 pub mod space;
 pub mod stats;
 pub mod sweep;
+pub mod tab;
 pub mod tray;
+pub mod weigh;
 
 use std::sync::Arc;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
@@ -55,6 +59,10 @@ pub enum Event {
     Start,
     /// The Windows key was pressed with E.
     Explore,
+    /// Ctrl, Shift and Escape were pressed.
+    Tasks,
+    /// Alt+Tab: which message this is, what to do, and when the key was pressed.
+    Turn(u32, crate::turns::Turn, std::time::Instant),
     /// The colour below the pointer, and whether it was chosen.
     Colour(Option<([u8; 3], bool)>),
 }
@@ -88,7 +96,7 @@ pub fn com() {
 }
 
 /// Straight blue, green, red and alpha.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pixels {
     pub w: u32,
     pub h: u32,

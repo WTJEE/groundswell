@@ -12,7 +12,7 @@ fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
 
 impl Files {
     fn tool(&self, id: &'static str, symbol: &'static str, tip: &'static str, act: Act, on: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let b = button(id, symbol, 32.).tooltip(move |_, cx| cx.new(|_| Tip(tip)).into());
+        let b = button(id, symbol, 32.).tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into());
         if on { b.on_click(cx.listener(move |this, _, window, cx| this.act(act.clone(), window, cx))) } else { b.opacity(0.3).cursor_default() }
     }
 
@@ -20,9 +20,10 @@ impl Files {
         let t = self.tab();
         let wide = f32::from(window.viewport_size().width) - self.side_width(window);
         let grid = self.store.grid;
-        let find_wide = (wide * 0.42).clamp(230., 420.);
+        let find_wide = (wide * 0.5).clamp(230., 480.);
         let find = t.find.as_ref().map(|f| {
-            let everywhere = f.everywhere;
+            let (everywhere, inside) = (f.everywhere, f.inside);
+            let narrow = find_wide < 340.;
             div()
                 .flex_none()
                 .w(px(find_wide))
@@ -36,7 +37,8 @@ impl Files {
                 .bg(ink(0.07))
                 .child(icon("search", 16., blue()))
                 .child(div().flex_1().min_w_0().child(f.input.clone()))
-                .child(link("find-where", if everywhere { "Everywhere" } else { "This folder" }).tooltip(move |_, cx| cx.new(|_| Tip(if everywhere { "Look in this folder  (Ctrl+F)" } else { "Look on all drives  (Ctrl+Shift+F)" })).into()).on_click(cx.listener(move |this, _, window, cx| this.act(if everywhere { Act::Find } else { Act::FindAll }, window, cx))))
+                .child(link("find-what", if inside { "In files" } else { "Names" }).tooltip(move |_, cx| cx.new(|_| Tip(if inside { "Look for names  (Ctrl+F)".into() } else { "Look inside of files  (Ctrl+G)".into() })).into()).on_click(cx.listener(move |this, _, window, cx| this.act(if inside { Act::Find } else { Act::FindInside }, window, cx))))
+                .children((!inside && !narrow).then(|| link("find-where", if everywhere { "Everywhere" } else { "This folder" }).tooltip(move |_, cx| cx.new(|_| Tip(if everywhere { "Look in this folder  (Ctrl+F)".into() } else { "Look on all drives  (Ctrl+Shift+F)".into() })).into()).on_click(cx.listener(move |this, _, window, cx| this.act(if everywhere { Act::Find } else { Act::FindAll }, window, cx)))))
                 .child(button("find-off", "close", 22.).on_click(cx.listener(|this, _, window, cx| this.shut_find(window, cx))))
         });
         let tools = div()
@@ -57,7 +59,7 @@ impl Files {
             .child(self.tool("new-tool", "new-folder", "New folder  (Ctrl+Shift+N)", Act::NewFolder, true, cx))
             .child(self.tool("tab-tool", "plus", "New tab  (Ctrl+T)", Act::NewTab, true, cx))
             .child(self.tool("view-tool", if grid { "list" } else { "grid" }, if grid { "As a list  (Ctrl+1)" } else { "As pictures  (Ctrl+2)" }, Act::Grid(!grid), true, cx))
-            .child(button("more-tool", "sliders", 32.).tooltip(|_, cx| cx.new(|_| Tip("View")).into()).on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+            .child(button("more-tool", "sliders", 32.).tooltip(|_, cx| cx.new(|_| Tip("View".into())).into()).on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                 this.menu = Some(menu::Open::new(e.position(), this.view_menu()));
                 cx.notify();
             })));
@@ -153,7 +155,13 @@ impl Files {
         let going = t.find.as_ref().is_some_and(|f| f.going && !f.everywhere);
         let everywhere = t.find.as_ref().filter(|f| f.everywhere);
         let n = t.rows.shown.len();
-        let mut words = if let Some(f) = everywhere.filter(|_| t.deep()) {
+        let inside = t.find.as_ref().filter(|_| t.inside());
+        let left_out = inside.map(|f| f.seen.left_out()).filter(|l| !l.is_empty());
+        let mut words = if let Some(f) = inside {
+            let files = f.seen.files.load(Relaxed);
+            let more = if f.seen.full.load(Relaxed) { ", and there are more" } else if going { " so far" } else { "" };
+            format!("{} line{}{more} in {} file{}", kinds::count(n), if n == 1 { "" } else { "s" }, kinds::count(files), if files == 1 { "" } else { "s" })
+        } else if let Some(f) = everywhere.filter(|_| t.deep()) {
             let more = if n == FIRST { ", the best ones first. Enter shows all" } else if n >= folder::MOST { ", and there are more" } else { "" };
             let wait = if f.missing.is_empty() { String::new() } else { format!("   {} still being read", f.missing.iter().map(|m| m.trim_end_matches('\\')).collect::<Vec<_>>().join(" ")) };
             format!("{} found{more}{wait}", kinds::count(n))
@@ -164,12 +172,15 @@ impl Files {
         } else if matches!(t.state, State::Trouble(_)) {
             String::new()
         } else {
-            kinds::items(n)
+            let whole = weigh::known(&t.path).filter(|w| self.store.sizes && w.size > 0);
+            kinds::items(n) + &whole.map_or(String::new(), |w| format!(", {}{}", kinds::size(w.size), if w.sure { "" } else { " so far" }))
         };
         if t.picked.len() > 0 {
             words += &format!("   {} selected", kinds::count(t.picked.len()));
-            if t.picked.bytes > 0 {
-                words += &format!(", {}", kinds::size(t.picked.bytes));
+            // Folders count with what is in them, if there are not too many to ask.
+            let folders: u64 = if self.store.sizes && t.picked.len() < 1000 { t.picked.iter().map(|i| i as usize).filter(|i| t.folder.items[*i].is(DIR)).filter_map(|i| weigh::known(&t.folder.path(i))).map(|w| w.size).sum() } else { 0 };
+            if t.picked.bytes + folders > 0 && inside.is_none() {
+                words += &format!(", {}", kinds::size(t.picked.bytes + folders));
             }
         }
         let said = self.rename.as_ref().and_then(|r| r.trouble).map(|why| (SharedString::from(why), true, None)).or_else(|| self.note.as_ref().map(|n| (n.text.clone(), n.bad, n.undo)));
@@ -183,6 +194,10 @@ impl Files {
             .text_size(pt(12.))
             .text_color(ink(FAINT))
             .child(div().flex_none().child(words))
+            .children(left_out.map(|l| {
+                let tip = SharedString::from(format!("Not looked into: {l}"));
+                div().id("left-out").min_w_0().truncate().child(format!("Left out: {l}")).tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+            }))
             .when(going, |d| d.child(link("stop", "Stop").on_click(cx.listener(|this, _, _, cx| this.stop_search(cx)))))
             .child(div().flex_1())
             .children(said.map(|(text, bad, undo)| {
@@ -202,11 +217,11 @@ fn link(id: &'static str, label: &'static str) -> Stateful<Div> {
     div().id(id).flex_none().h(px(28.)).px(px(8.)).flex().items_center().rounded(px(7.)).cursor_pointer().font_weight(FontWeight::SEMIBOLD).text_color(blue()).hover(|s| s.bg(ink(0.07))).child(label)
 }
 
-struct Tip(&'static str);
+struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pt(px(4.)).child(div().px(px(10.)).py(px(6.)).rounded(px(8.)).bg(rgb(0x22252B)).border_1().border_color(ink(0.08)).font_family("Inter").text_size(pt(12.)).text_color(ink(TEXT)).child(self.0))
+        div().pt(px(4.)).child(div().px(px(10.)).py(px(6.)).rounded(px(8.)).bg(rgb(0x22252B)).border_1().border_color(ink(0.08)).font_family("Inter").text_size(pt(12.)).text_color(ink(TEXT)).max_w(px(420.)).child(self.0.clone()))
     }
 }
 

@@ -1,11 +1,13 @@
 //! Everything that is drawn. This file holds what all parts share.
 
 pub mod bar;
+pub mod cards;
 pub mod day;
 pub mod fit;
 pub mod flow;
 pub mod icons;
 pub mod input;
+pub mod live;
 pub mod living;
 pub mod look;
 pub mod menu;
@@ -16,6 +18,7 @@ pub mod shots;
 pub mod song;
 pub mod stage;
 pub mod start;
+pub mod switch;
 
 pub use icons::icon;
 pub use sheet::{close, start_key, toggle};

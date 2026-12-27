@@ -64,8 +64,8 @@ impl Picked {
     pub fn moved(&self, old: &Folder, new: &Folder) -> Self {
         let mut out = Self::default();
         if self.n > 0 {
-            let names: HashSet<&[u8]> = self.iter().map(|i| old.key(i as usize)).collect();
-            (0..new.items.len()).filter(|i| names.contains(new.key(*i))).for_each(|i| out.set(new, i as u32, true));
+            let names: HashSet<_> = self.iter().map(|i| old.whose(i as usize)).collect();
+            (0..new.items.len()).filter(|i| names.contains(&new.whose(*i))).for_each(|i| out.set(new, i as u32, true));
         }
         out
     }

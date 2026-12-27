@@ -6,15 +6,20 @@ use super::*;
 use crate::hub::{Group, Hub, Panel};
 use crate::keep::Look;
 use crate::looks::{Element as Part, Knob};
+use crate::sea;
 use crate::sys::{audio, desk::Screen, media};
 use crate::sys::tray;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// One bar on one screen: the waves behind, everything else in front.
 pub struct Bar {
     hub: Entity<Hub>,
     deck: Entity<Deck>,
+    /// Its name in the sea.
+    number: u64,
 }
 
 impl Bar {
@@ -30,7 +35,9 @@ impl Bar {
             }
         })
         .detach();
-        Self { hub, deck }
+        let number = cx.entity_id().as_u64();
+        cx.on_release(move |_, _| sea::leave(number)).detach();
+        Self { hub, deck, number }
     }
 
     /// The same bar gets another place.
@@ -52,22 +59,31 @@ fn room(s: &Screen) -> (f32, f32) {
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub.read(cx);
-        let (waves, tide, editing) = (hub.keep.look.waves > 0, hub.tide.clone(), hub.editing());
+        let (waves, tide, editing, demo) = (hub.keep.look.waves > 0, hub.tide.clone(), hub.editing(), hub.demo);
         // In the stage the bar is a part of a larger window, and an edited one has room to grow.
         let deck = self.deck.read(cx);
         let (w, h, changing) = (deck.wide, deck.high(), deck.changing);
         let scale = window.scale_factor();
+        // Mostly they lie on a layer below this one and move without us.
+        let layered = !demo && sea::there();
+        if layered && let Some(window) = sheet::hwnd(window) {
+            sea::stand(sea::Place { bar: self.number, window: window.0 as isize, scale, high: h, shore: false });
+        }
+        let waves = waves && !layered;
         let wave = waves.then(|| {
             let (wave, old) = tide.update(cx, |t, _| t.show(w, h, scale, changing));
             old.into_iter().for_each(|p| cx.drop_image(p, None));
             wave
         });
+        // Dark enough for the dust and for every word on it, whatever picture lies behind.
+        let veil = waves.then(|| div().absolute().left_0().bottom_0().w_full().h(px(h)).bg(linear_gradient(180., linear_color_stop(ground().opacity(0.34), 0.), linear_color_stop(ground().opacity(0.74), 1.))));
         div()
             .size_full()
             .relative()
             .font_family("Inter")
             // Above the bar there is nothing while it is edited, so a click there ends that.
             .when(editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| close(&this.hub, cx))))
+            .children(veil)
             .children(wave.map(|p| picture(p, 0.).absolute().left_0().bottom_0().w_full().h(px(h))))
             .child(AnyView::from(self.deck.clone()).cached(StyleRefinement::default().absolute().inset_0().size_full()))
     }
@@ -84,9 +100,10 @@ struct Deck {
     look: Look,
     changing: bool,
     fit: Fit,
-    /// The program below the pointer. The number tells later timers whether they still matter.
+    /// The program below the pointer.
     over: Option<String>,
-    turn: usize,
+    /// Where the programs stand.
+    middles: Rc<RefCell<HashMap<String, Pixels>>>,
     moves: HashMap<String, Move>,
     drawn: Instant,
     unfold: Unfold,
@@ -138,13 +155,12 @@ impl Deck {
         let (wide, least) = room(&screen);
         let look = hub.read(cx).keep.look;
         let unfold = Unfold::new(look.tray);
-        Self { hub, screen, wide, least, look, changing: false, fit: Fit::default(), over: None, turn: 0, moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default(), shot: Default::default() }
+        Self { hub, screen, wide, least, look, changing: false, fit: Fit::default(), over: None, middles: Default::default(), moves: HashMap::new(), drawn: Instant::now(), unfold, mark: Mark::default(), shot: Default::default() }
     }
 
     fn toggle(&mut self, panel: Panel, x: Pixels, cx: &mut Context<Self>) {
-        self.turn += 1;
-        let x = self.screen.all[0] as f32 + f32::from(x) * self.screen.scale;
-        toggle(&self.hub, panel, x, self.screen.monitor, cx);
+        cards::calm(cx);
+        toggle(&self.hub, panel, self.on_screen(x), self.screen.monitor, cx);
     }
 
     fn peeking(&self, cx: &App) -> Option<String> {
@@ -158,51 +174,31 @@ impl Deck {
     /// Shows the windows of a program once the pointer rests on it, and hides them once it left.
     fn hover(&mut self, id: String, on: bool, x: Pixels, cx: &mut Context<Self>) {
         if on {
-            self.over = Some(id);
+            self.over = Some(id.clone());
         } else if self.over.as_ref() == Some(&id) {
             self.over = None;
         }
-        self.turn += 1;
         cx.notify();
-        let turn = self.turn;
-        let open = self.peeking(cx).is_some();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(if open { 130 } else { 420 })).await;
-            loop {
-                let again = this.update(cx, |this, cx| {
-                    if this.turn != turn {
-                        return false;
-                    }
-                    let busy = this.hub.read(cx).open.as_ref().is_some_and(|o| !matches!(o.panel, Panel::Peek(_) | Panel::Song));
-                    match (&this.over, this.peeking(cx)) {
-                        _ if busy => false,
-                        (Some(id), now) if now.as_ref() != Some(id) => {
-                            let panel = if id == song::KEY { Panel::Song } else { Panel::Peek(id.clone()) };
-                            this.toggle(panel, x, cx);
-                            false
-                        }
-                        (None, Some(_)) => {
-                            let hub = this.hub.clone();
-                            if sheet::pointer_inside(&hub, cx) {
-                                return true;
-                            }
-                            close(&hub, cx);
-                            false
-                        }
-                        _ => false,
-                    }
-                });
-                if !again.unwrap_or(false) {
-                    return;
-                }
-                cx.background_executor().timer(Duration::from_millis(180)).await;
-            }
-        })
-        .detach();
+        cards::hover(&self.hub, &id, on, self.on_screen(self.middle(&id, x)), self.screen.monitor, cx);
+    }
+
+    /// The middle of an icon, or else where the pointer is.
+    fn middle(&self, id: &str, x: Pixels) -> Pixels {
+        self.middles.borrow().get(id).copied().unwrap_or(x)
+    }
+
+    /// Notes where a program stands on the bar.
+    fn measured(&self, id: &str) -> impl IntoElement + use<> {
+        let (all, id) = (self.middles.clone(), id.to_string());
+        canvas(move |b, _, _| _ = all.borrow_mut().insert(id, b.center().x), |_, _, _, _| ()).absolute().size_full()
+    }
+
+    fn on_screen(&self, x: Pixels) -> f32 {
+        self.screen.all[0] as f32 + f32::from(x) * self.screen.scale
     }
 
     fn press(&mut self, g: &Group, new: bool, x: Pixels, cx: &mut Context<Self>) {
-        self.turn += 1;
+        cards::calm(cx);
         self.moves.entry(g.id.clone()).or_default().hop = Some(Instant::now());
         cx.notify();
         let hub = self.hub.read(cx);
@@ -214,7 +210,7 @@ impl Deck {
             ([_, ..], _) => {
                 // Several windows: the choice stays open.
                 if self.peeking(cx).as_ref() != Some(&g.id) {
-                    self.toggle(Panel::Peek(g.id.clone()), x, cx);
+                    self.toggle(Panel::Peek(g.id.clone()), self.middle(&g.id, x), cx);
                 }
                 return;
             }
@@ -294,7 +290,7 @@ impl Deck {
     /// Something that stands on the bar.
     fn pill(&self) -> Div {
         let h = self.inner();
-        div().h(px(h)).flex().flex_none().items_center().rounded(px(self.look.corner(h))).bg(ground().opacity(0.97)).border_1().border_color(ink(0.09)).occlude()
+        div().h(px(h)).flex().flex_none().items_center().rounded(px(self.look.corner(h))).bg(ground().opacity(if self.look.waves > 0 { 0.5 } else { 0.97 })).border_1().border_color(ink(0.09)).occlude()
     }
 
     fn program(&self, g: Group, picture: Option<crate::hub::Pair>, wide: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -319,6 +315,7 @@ impl Deck {
             .when(g.front || open, |s| s.bg(ink(0.10)))
             .hover(|s| s.bg(ink(0.13)))
             .active(|s| s.bg(ink(0.18)))
+            .child(self.measured(&g.id))
             .child(match picture {
                 Some(p) => canvas(|_, _, _| (), move |b, _, window, _| {
                     // On whole pixels, or the icon turns soft.
@@ -529,7 +526,7 @@ impl Render for Deck {
         // Unfolds the icons of what runs in the background, right here on the bar.
         let unfolded = look.tray;
         let arrow = button("tray", if unfolded { "right" } else { "back" }, inner - 8.0).on_click(cx.listener(move |this, _, _, cx| {
-            this.turn += 1;
+            cards::calm(cx);
             close(&this.hub, cx);
             this.hub.update(cx, |h, cx| h.set_look(|l| l.tray = !unfolded, cx));
         }));
@@ -597,15 +594,17 @@ impl Render for Deck {
                 .hover(|s| s.bg(ink(0.11)))
                 .active(|s| s.bg(ink(0.17)))
                 .opacity(there)
+                .relative()
+                .child(self.measured(&key))
                 .child(super::picture(picture, 0.).size(px(look.small() * (0.55 + 0.45 * there))))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                    this.turn += 1;
+                    cards::calm(cx);
                     close(&this.hub, cx);
                     tray::press(target, if e.click_count() > 1 { tray::Press::Double } else { tray::Press::Left });
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    this.turn += 1;
+                    cards::calm(cx);
                     close(&this.hub, cx);
                 }))
                 // Its menu would vanish again if it came before the button is up.
@@ -675,7 +674,7 @@ impl Render for Deck {
             .items_center()
             .gap(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                this.turn += 1;
+                cards::calm(cx);
                 if editing {
                     // The bar itself is chosen like everything on it.
                     cx.stop_propagation();

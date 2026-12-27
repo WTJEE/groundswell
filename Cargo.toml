@@ -1,6 +1,6 @@
 [package]
 name = "groundswell"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "A taskbar for Windows in Rust and GPUI"
 
@@ -37,6 +37,7 @@ features = [
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
@@ -87,11 +88,14 @@ features = [
 ]
 
 [build-dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc"] }
 winresource = "0.1"
 
-# GPUI's own window layer, changed so that it rests when nothing moves. See vendor/README.md.
+# GPUI's own window layer, changed so that it rests when nothing moves and leaves room for the
+# waves below. See vendor/README.md.
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 # What people get: everything is optimised together, which takes minutes and makes it smaller.
 [profile.release]

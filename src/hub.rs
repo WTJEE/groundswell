@@ -4,6 +4,7 @@ use crate::day;
 use crate::dust::{self, Tide};
 use crate::keep::{Keep, Look, Pin, Plan};
 use crate::looks::{Element, Knob, Steps};
+use crate::sea;
 use crate::sys::{self, Event, Pixels, Tx, apps, audio, desk, files, icons, keys, media, stats, tray};
 use crate::ui::shots::Shelf;
 use gpui::*;
@@ -72,6 +73,8 @@ pub struct Hub {
     tx: Tx,
     pub keep: Keep,
     pub tide: Entity<Tide>,
+    /// The waves have a layer of their own, as far as is known.
+    layered: bool,
 
     pub desktop: apps::Desktop,
     /// Programs in the order they appeared, so that nothing jumps.
@@ -151,6 +154,7 @@ impl Hub {
         let mut hub = Self {
             demo,
             tide: cx.new(|_| Tide::default()),
+            layered: false,
             desktop: Default::default(),
             order: vec![],
             apps: vec![],
@@ -205,6 +209,8 @@ impl Hub {
             }
             keys::WIN_KEY.store(hub.keep.win_key, std::sync::atomic::Ordering::Relaxed);
             keys::WIN_E.store(hub.keep.win_e, std::sync::atomic::Ordering::Relaxed);
+            keys::WIN_T.store(hub.keep.win_t, std::sync::atomic::Ordering::Relaxed);
+            sys::tab::ALT_TAB.store(hub.keep.alt_tab, std::sync::atomic::Ordering::SeqCst);
             sys::doors::set(hub.keep.win_e);
             if !desk::looking_only() {
                 sys::find::tend();
@@ -258,8 +264,18 @@ impl Hub {
     /// Moves the waves while nothing can be heard. Returns how long to wait, in milliseconds.
     fn drift(&mut self, cx: &mut Context<Self>) -> u64 {
         let saving = self.stats.battery.is_some_and(|b| !b.1) && self.settings.mode == desk::Mode::Saving;
-        let away = !self.desktop.full.is_empty() || saving || !self.demo && desk::idle() > 60;
-        if self.keep.look.waves < 2 || away {
+        let (full, calm) = (!self.desktop.full.is_empty(), saving || !self.demo && desk::idle() > 60);
+        if !self.demo && sea::there() {
+            // They have a layer and a thread of their own, which only has to know this much.
+            sea::mood(self.keep.look.waves, calm, full);
+            self.layered = true;
+            return 700;
+        }
+        if std::mem::take(&mut self.layered) {
+            // The layer broke, so the bar draws them from now on.
+            self.tide.update(cx, |_, cx| cx.notify());
+        }
+        if self.keep.look.waves < 2 || calm || full {
             return 700;
         }
         self.tide.update(cx, |t, cx| {
@@ -271,10 +287,14 @@ impl Hub {
     }
 
     /// Puts what changed where everyone can see it. Cheap enough for every step of a hand.
-    fn apply_look(&self, cx: &mut Context<Self>) {
+    fn apply_look(&mut self, cx: &mut Context<Self>) {
         let l = self.keep.look;
         crate::ui::TEXT_SIZE.store((l.text() * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
         crate::ui::paint_all(l.colour);
+        if !self.demo {
+            sea::look(crate::ui::accent(), l.sea());
+            self.drift(cx);
+        }
         self.tide.update(cx, |t, cx| {
             t.shape(l.sea().0, l.sea().1);
             cx.notify();
@@ -471,7 +491,8 @@ impl Hub {
     fn hear(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Level(v) => {
-                if self.keep.look.waves == 0 {
+                // A game is loud all the time, and has the screen to itself.
+                if self.keep.look.waves == 0 || !self.desktop.full.is_empty() {
                     return;
                 }
                 // The waves are drawn without the rest.
@@ -558,7 +579,13 @@ impl Hub {
                 let hub = cx.entity();
                 cx.defer(move |cx| crate::ui::start_key(&hub, cx));
             }
+            Event::Turn(n, turn, when) => {
+                let hub = cx.entity();
+                cx.defer(move |cx| crate::ui::switch::hear(&hub, n, turn, when, cx));
+                return;
+            }
             Event::Explore => self.launch("groundswell:--files --front", false),
+            Event::Tasks => self.launch("groundswell:--tasks --front", false),
             Event::Colour(c) => {
                 self.colour = c.filter(|c| !c.1).map(|c| c.0);
                 if let Some((c, true)) = c {
@@ -636,13 +663,14 @@ impl Hub {
 
     /// The picture of a program. Asks for it the first time, and shows it once it is there.
     pub fn icon(&self, id: &str, open: Option<&str>) -> Option<Pair> {
+        // Our own are drawn.
+        if crate::app::symbol(id).is_some() {
+            return None;
+        }
         if let Some(i) = self.icons.get(id) {
             return Some(i.clone());
         }
-        // Our own have a symbol instead.
-        if crate::app::symbol(id).is_none() {
-            self.ask(id, open);
-        }
+        self.ask(id, open);
         None
     }
 
@@ -657,9 +685,11 @@ impl Hub {
     /// What stands on the bar: pinned programs first, then the others that are open.
     pub fn groups(&self) -> Vec<Group> {
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        let mut out: Vec<Group> = self.keep.pins.iter().flatten().map(|p| Group { id: p.id.clone(), name: p.name.clone(), open: Some(p.open.clone()), pinned: true, windows: vec![], front: false }).collect();
+        // Ours stand in for some of Windows, and then their windows belong to those pins.
+        let name = |p: &Pin| crate::app::instead(&p.id).and_then(|i| i.strip_prefix("Groundswell.")).map_or(p.name.clone(), str::to_string);
+        let mut out: Vec<Group> = self.keep.pins.iter().flatten().map(|p| Group { id: p.id.clone(), name: name(p), open: Some(p.open.clone()), pinned: true, windows: vec![], front: false }).collect();
         for id in &self.order {
-            if !out.iter().any(|g| same(&g.id, id)) {
+            if !out.iter().any(|g| same(&g.id, id) || g.pinned && crate::app::instead(&g.id) == Some(id.as_str())) {
                 let app = self.apps.iter().find(|a| same(&a.id, id));
                 let exe = self.desktop.windows.iter().find(|w| w.id == *id).map(|w| w.exe.clone()).unwrap_or_default();
                 let stem = exe.rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe").to_string();
@@ -667,7 +697,8 @@ impl Hub {
             }
         }
         for w in &self.desktop.windows {
-            if let Some(g) = out.iter_mut().find(|g| same(&g.id, &w.id)) {
+            let at = out.iter().position(|g| same(&g.id, &w.id)).or_else(|| out.iter().position(|g| g.pinned && crate::app::instead(&g.id) == Some(w.id.as_str())));
+            if let Some(g) = at.map(|i| &mut out[i]) {
                 g.front |= w.hwnd == self.desktop.front;
                 g.windows.push(w.clone());
             }
@@ -793,6 +824,20 @@ impl Hub {
         if !self.demo {
             sys::doors::set(on);
         }
+        self.save();
+        cx.notify();
+    }
+
+    pub fn use_win_t(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.keep.win_t = on;
+        keys::WIN_T.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.save();
+        cx.notify();
+    }
+
+    pub fn use_alt_tab(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.keep.alt_tab = on;
+        sys::tab::ALT_TAB.store(on, std::sync::atomic::Ordering::SeqCst);
         self.save();
         cx.notify();
     }

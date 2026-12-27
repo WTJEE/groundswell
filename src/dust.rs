@@ -24,7 +24,7 @@ pub fn picture(w: u32, h: u32, bgra: Vec<u8>) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(p)]))
 }
 
-fn smooth(x: f32) -> f32 {
+pub fn smooth(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -82,7 +82,7 @@ fn ink() -> Ink {
 }
 
 /// The depths and heights of a colour, as far apart as those of the blue.
-fn tones(colour: u32) -> [[f32; 3]; 4] {
+pub fn tones(colour: u32) -> [[f32; 3]; 4] {
     if colour == crate::looks::BLUE {
         return TONES;
     }
@@ -153,27 +153,17 @@ impl Turn {
     }
 }
 
-/// The swell along the bar. What can be heard starts in the middle and travels to both ends.
+/// What was heard. It starts in the middle of the bar and travels to both ends.
 #[derive(Default)]
-pub struct Tide {
+pub struct Echo {
     /// How loud it was, the latest first.
     past: VecDeque<f32>,
-    time: f32,
     follow: f32,
-    plane: Vec<u16>,
     /// When something was last heard.
     heard: Option<Instant>,
-    /// Counts the steps. Bars of the same size share the picture of a step.
-    pub step: u64,
-    drawn: Vec<(u64, [f32; 3], Arc<RenderImage>)>,
-    /// Height and light as chosen, if not the normal ones.
-    sea: Option<(f32, f32)>,
 }
 
-/// How far a wave travels in one step, in points of the interface.
-const STEP: f32 = 13.0;
-
-impl Tide {
+impl Echo {
     /// Takes the level of the last thirtieth of a second.
     pub fn hear(&mut self, level: f32) {
         // Quiet passages should be seen, too.
@@ -181,17 +171,59 @@ impl Tide {
         self.follow += (level - self.follow) * if level > self.follow { 0.62 } else { 0.16 };
         self.past.push_front(self.follow);
         self.past.truncate(400);
-        self.time += 1.0 / 30.0;
-        self.step += 1;
         self.heard = Some(Instant::now());
     }
 
+    pub fn since(&self) -> Duration {
+        self.heard.map_or(Duration::MAX, |h| h.elapsed())
+    }
+
+    /// Whether there is something to hear.
+    pub fn sounds(&self) -> bool {
+        self.since() < Duration::from_millis(250)
+    }
+
+    /// The latest first. Beyond them it was silent.
+    pub fn past<const N: usize>(&self) -> [f32; N] {
+        std::array::from_fn(|i| self.past.get(i).copied().unwrap_or(0.0))
+    }
+}
+
+/// The swell along the bar, as the processor draws it.
+#[derive(Default)]
+pub struct Tide {
+    echo: Echo,
+    time: f32,
+    plane: Vec<u16>,
+    /// Counts the steps. Bars of the same size share the picture of a step.
+    pub step: u64,
+    drawn: Vec<(u64, [f32; 3], Arc<RenderImage>)>,
+    /// Height and light as chosen, if not the normal ones.
+    sea: Option<(f32, f32)>,
+}
+
+/// How far a wave travels in one step, in points of the interface. The same as in sea.hlsl.
+const STEP: f32 = 13.0;
+
+/// A higher bar needs more rows for the same dust.
+pub fn rows(high: f32) -> usize {
+    ((high / 5.4).round() as usize).clamp(9, 16)
+}
+
+impl Tide {
+    /// Takes the level of the last thirtieth of a second.
+    pub fn hear(&mut self, level: f32) {
+        self.echo.hear(level);
+        self.time += 1.0 / 30.0;
+        self.step += 1;
+    }
+
     /// How often a quiet sea moves.
-    pub const DRIFT: Duration = Duration::from_millis(66);
+    pub const DRIFT: Duration = Duration::from_millis(50);
 
     /// A small step of a quiet sea. Says no while there is something to hear.
     pub fn drift(&mut self) -> bool {
-        if self.heard.is_some_and(|h| h.elapsed() < Duration::from_millis(250)) {
+        if self.echo.sounds() {
             return false;
         }
         self.time += Self::DRIFT.as_secs_f32() * 0.7;
@@ -225,15 +257,14 @@ impl Tide {
     fn at(&self, far: f32) -> f32 {
         let f = far / STEP;
         let (i, k) = (f as usize, f.fract());
-        let get = |i: usize| self.past.get(i).copied().unwrap_or(0.0);
+        let get = |i: usize| self.echo.past.get(i).copied().unwrap_or(0.0);
         // Waves lose strength on their way.
         (get(i) + (get(i + 1) - get(i)) * k) * (1.0 - far / 1700.0).max(0.25)
     }
 
-    fn draw(&mut self, w: f32, h: f32, scale: f32) -> Arc<RenderImage> {
+    pub fn draw(&mut self, w: f32, h: f32, scale: f32) -> Arc<RenderImage> {
         let (high, light) = self.sea.unwrap_or((1.0, 1.0));
-        // A higher bar needs more rows for the same dust.
-        let rows = ((h / 5.4).round() as usize).clamp(9, 16);
+        let rows = rows(h);
         let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
         let mut plane = std::mem::take(&mut self.plane);
         plane.clear();
@@ -253,11 +284,21 @@ impl Tide {
             for (i, &loud) in loud.iter().enumerate() {
                 let x = (i as f32 + 0.5) * step;
                 let wave: f32 = parts.iter_mut().map(Turn::next).sum();
-                let y = 0.96 - high * (0.62 * d * (0.72 + 0.28 * loud) + (0.13 + 0.30 * loud) * (0.5 + 0.5 * d) * (wave + 0.42));
-                let v = light * (560.0 + 760.0 * loud) * (1.0 - 0.55 * d) * (0.35 + 0.65 * smooth(wave * 0.6 + 0.5));
+                // From below the edge up to the top, so that the whole bar is water.
+                let y = 1.02 - high * (0.78 * d * (0.84 + 0.16 * loud) + (0.13 + 0.26 * loud) * (0.55 + 0.45 * d) * (wave + 0.42));
+                let v = light * (640.0 + 720.0 * loud) * (1.0 - 0.45 * d) * (0.35 + 0.65 * smooth(wave * 0.6 + 0.5));
                 let shift = if r % 2 == 0 { 0.0 } else { 2.3 };
                 add_big(&mut plane, area, (x + shift) * scale, y * area.1 as f32, v * if scale >= 1.5 { 1.0 } else { 0.66 });
             }
+        }
+        // Single grains leave the water, rise and go out.
+        let mut seed = 0x2545_F491;
+        for _ in 0..(w / 13.0) as usize {
+            let (place, beat, fast) = (random(&mut seed), random(&mut seed), random(&mut seed));
+            let life = (t * (0.05 + 0.07 * fast) + beat).fract();
+            let x = (place * w + (t * 0.5 + beat * TAU).sin() * 9.0 + (fast - 0.5) * 40.0 * life).rem_euclid(w);
+            let v = light * 1250.0 * (life * std::f32::consts::PI).sin() * (0.35 + 0.65 * beat);
+            add_big(&mut plane, area, x * scale, (0.98 - 0.94 * life) * area.1 as f32, v * if scale >= 1.5 { 1.0 } else { 0.66 });
         }
         let out = develop(&mut plane, area);
         self.plane = plane;
@@ -332,9 +373,11 @@ pub fn head(w: f32, h: f32, scale: f32, t: f32) -> Arc<RenderImage> {
     develop(&mut plane, area)
 }
 
+/// How many rows of points the hills have.
+pub const HILLS: usize = 16;
+
 /// Slow hills of points along the foot of a panel.
 pub fn hills(w: f32, h: f32, scale: f32, t: f32) -> Arc<RenderImage> {
-    const ROWS: usize = 16;
     let area = (((w * scale) as usize).max(8), ((h * scale) as usize).max(8));
     let mut plane = vec![0u16; area.0 * area.1];
     let n = (w / 4.4) as usize;
@@ -342,8 +385,8 @@ pub fn hills(w: f32, h: f32, scale: f32, t: f32) -> Arc<RenderImage> {
     for i in 0..n {
         let x = (i as f32 + 0.5) / n as f32;
         let at = x * w / 100.0;
-        for r in 0..ROWS {
-            let d = r as f32 / (ROWS - 1) as f32;
+        for r in 0..HILLS {
+            let d = r as f32 / (HILLS - 1) as f32;
             let a = at * 0.9 - t * 0.55 + d * 2.3;
             let wave = 0.62 * a.sin() + 0.26 * (at * 2.0 + t * 0.4 + d * 3.4).sin() + 0.12 * (at * 4.1 - t * 0.9 + d).sin();
             let y = 0.99 - 0.60 * d * rise - (0.10 + 0.17 * d) * (wave + 0.35) * rise;

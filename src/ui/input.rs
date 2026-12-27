@@ -43,6 +43,11 @@ impl TextInput {
         }
     }
 
+    /// What stands there while nothing is typed.
+    pub fn placeholder(&mut self, text: &str) {
+        self.placeholder = text.to_string().into();
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

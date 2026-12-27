@@ -6,12 +6,13 @@ use crate::sys::desk;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Room around a panel for its shadow.
-const MARGIN: f32 = 26.0;
+pub const MARGIN: f32 = 26.0;
 /// Between a panel and the bar, and between a panel and the edge of the screen.
 const GAP: f32 = 10.0;
 
@@ -25,6 +26,17 @@ pub fn hwnd(window: &Window) -> Option<HWND> {
 unsafe extern "system" fn bare(h: HWND, m: u32, w: WPARAM, l: LPARAM, _: usize, focus: usize) -> LRESULT {
     match m {
         WM_MOUSEACTIVATE if focus == 0 => LRESULT(MA_NOACTIVATE as isize),
+        desk::PRETEND if desk::looking_only() => {
+            desk::pretend(w.0 as i32, l.0 as i32);
+            LRESULT(0)
+        }
+        // What happens when our windows hang can be tried, too.
+        desk::HANG if desk::looking_only() => {
+            std::thread::sleep(Duration::from_millis(w.0 as u64));
+            LRESULT(0)
+        }
+        // Windows notices that the real pointer is somewhere else.
+        WM_MOUSELEAVE if w.0 != desk::PRETEND as usize && desk::pretends() => LRESULT(0),
         // The whole window is ours to draw on.
         WM_NCCALCSIZE if w.0 != 0 => LRESULT(0),
         _ => unsafe { DefSubclassProc(h, m, w, l) },
@@ -110,6 +122,8 @@ pub fn measure(hub: &Hub, panel: &Panel) -> (f32, f32) {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Shape {
     pub small: bool,
+    /// Appears where it is. Live pictures would lag behind anything that moves.
+    pub still: bool,
     /// Only as high as what is in it. The size from `measure` is the most it may take.
     pub fits: bool,
     /// Comes up from behind the bar as a whole.
@@ -117,14 +131,32 @@ pub struct Shape {
 }
 
 pub fn shape(panel: &Panel) -> Shape {
-    Shape { small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Shots), tall: matches!(panel, Panel::Start) }
+    Shape { still: matches!(panel, Panel::Peek(_)), small: matches!(panel, Panel::Menu(_) | Panel::Peek(_) | Panel::Song), fits: matches!(panel, Panel::Day | Panel::Quick | Panel::Shots), tall: matches!(panel, Panel::Start) }
 }
 
 /// How long a panel takes to leave.
 pub const LEAVE: Duration = Duration::from_millis(130);
 
+/// What a panel is doing.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Motion {
+    Arrive,
+    Leave,
+    /// Nothing, seen this much.
+    Still(f32),
+}
+
+thread_local! {
+    static SEEN: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// How much the panel that is being painted can be seen. For what Windows draws on top of it.
+pub fn seen() -> f32 {
+    SEEN.get()
+}
+
 /// The ground every panel stands on. It rises from behind the bar and sinks back there.
-pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits, tall }: Shape, leaving: bool) -> impl IntoElement {
+pub fn frame(id: impl Into<ElementId>, body: impl IntoElement, Shape { small, still, fits, tall }: Shape, motion: Motion) -> impl IntoElement {
     let round = if small { 14. } else { ROUND };
     let shadow = |a, y: f32, blur: f32| BoxShadow { color: black().opacity(a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false };
     div()
@@ -143,17 +175,30 @@ pub fn frame(id: impl Into<ElementId>, body: AnyView, Shape { small, fits, tall 
         .child(body)
         .occlude()
         .with_animation(
-            ElementId::from((id.into(), if leaving { "leave" } else { "arrive" })),
-            if leaving { Animation::new(LEAVE).with_easing(|t| t * t) } else { Animation::new(Duration::from_millis(if small { 160 } else if tall { 380 } else { 300 })).with_easing(ease_out_quint()) },
+            ElementId::from((id.into(), match motion { Motion::Leave => "leave", Motion::Arrive => "arrive", _ => "still" })),
+            match motion {
+                Motion::Leave => Animation::new(LEAVE).with_easing(|t| t * t),
+                Motion::Arrive => Animation::new(Duration::from_millis(if still { 120 } else if small { 160 } else if tall { 380 } else { 300 })).with_easing(ease_out_quint()),
+                Motion::Still(_) => Animation::new(Duration::from_millis(1)),
+            },
             move |e, t| {
-                let way = if small { 10. } else { 70. };
-                match (leaving, tall) {
-                    (true, _) => e.opacity(1. - t).top(px(way * 0.5 * t)),
-                    (_, true) => e.top(relative(1. - t)),
-                    _ => e.opacity((t * 1.6).min(1.)).top(px((1. - t) * way)),
-                }
+                let way = if still { 0. } else if small { 10. } else { 70. };
+                let (strong, down) = match motion {
+                    Motion::Still(s) => (s, px(0.).into()),
+                    Motion::Leave => (1. - t, px(way * 0.5 * t).into()),
+                    Motion::Arrive if tall => (1., relative(1. - t)),
+                    Motion::Arrive => ((t * 1.6).min(1.), DefiniteLength::from(px((1. - t) * way))),
+                };
+                SEEN.set(strong);
+                e.opacity(strong).top(down)
             },
         )
+}
+
+/// The room around a panel in its window.
+pub fn margins(d: Stateful<Div>) -> Stateful<Div> {
+    // The window ends where the bar begins.
+    d.size_full().flex().flex_col().justify_end().p(px(MARGIN)).pb(px(GAP / 2.))
 }
 
 /// The window of a panel.
@@ -170,15 +215,7 @@ struct Sheet {
 
 impl Render for Sheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("sheet")
-            .size_full()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .p(px(MARGIN))
-            // The window ends where the bar begins.
-            .pb(px(GAP / 2.))
+        margins(div().id("sheet"))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
@@ -188,17 +225,17 @@ impl Render for Sheet {
             // The shadow belongs to whatever is behind it.
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| close(&this.hub, cx)))
-            .child(frame("panel", self.body.clone(), self.shape, self.leaving))
+            .child(frame("panel", self.body.clone(), self.shape, if self.leaving { Motion::Leave } else { Motion::Arrive }))
     }
 }
 
-/// Closes whatever is open.
 /// Whether this panel is the one that is open, and not one that is on its way out. One that
 /// closes itself whenever the hub changes has to ask first, or it goes on doing so forever.
 pub fn is_open(hub: &Entity<Hub>, panel: &Panel, cx: &App) -> bool {
     hub.read(cx).open.as_ref().is_some_and(|o| o.panel == *panel)
 }
 
+/// Closes whatever is open.
 pub fn close(hub: &Entity<Hub>, cx: &mut App) {
     let hub = hub.clone();
     cx.defer(move |cx| {
@@ -210,6 +247,9 @@ pub fn close(hub: &Entity<Hub>, cx: &mut App) {
             }
             open
         });
+        if open.as_ref().is_some_and(|o| matches!(o.panel, Panel::Peek(_))) {
+            return cards::leave(cx);
+        }
         if let Some(w) = open.and_then(|o| o.window) {
             if let Some(w) = w.downcast::<Sheet>() {
                 _ = w.update(cx, |sheet, _, cx| {
@@ -228,7 +268,12 @@ pub fn close(hub: &Entity<Hub>, cx: &mut App) {
 
 /// Opens a panel around `x`, or closes it if it is open there already.
 pub fn toggle(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
-    let same = hub.read(cx).open.as_ref().is_some_and(|o| o.panel == panel && o.monitor == monitor);
+    let now = hub.read(cx).open.as_ref();
+    let same = now.is_some_and(|o| o.panel == panel && o.monitor == monitor);
+    // One preview takes the place of another.
+    if !same && now.is_none_or(|o| matches!(o.panel, Panel::Peek(_))) && matches!(panel, Panel::Peek(_)) {
+        return open(hub, panel, x, monitor, cx);
+    }
     close(hub, cx);
     if !same {
         let hub = hub.clone();
@@ -237,7 +282,7 @@ pub fn toggle(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut 
 }
 
 /// Left, top, width and height of the window for a panel, in pixels of the screen.
-fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
+pub fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
     let (w, h) = measure(hub, panel);
     // The editor leaves room for the bar to grow.
     let floor = if *panel == Panel::Look { s.top.min(s.all[3] - (look::LIFT * s.scale) as i32) } else { s.top };
@@ -248,12 +293,13 @@ fn spot(hub: &Hub, panel: &Panel, x: f32, s: desk::Screen) -> [i32; 4] {
     [(x - w / 2.).clamp(left, right.max(left)) as i32, top as i32, w as i32, h as i32]
 }
 
-/// For tests: no taskbar and no dock hears of this window, so none of them moves because of it.
+/// For tests: no taskbar and no dock hears of this window, so none of them moves because of it,
+/// and Windows never gives it the keyboard when another one closes.
 /// To be called before it is shown.
 pub fn unlisted(h: HWND) {
     unsafe {
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize) | WS_EX_TOOLWINDOW.0 as isize);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_APPWINDOW.0 as isize) | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize);
     }
 }
 
@@ -266,6 +312,12 @@ pub fn settle<V: 'static>(window: WindowHandle<V>, wanted: bool, cx: &mut App) -
     at.ok().flatten()
 }
 
+/// The screen with this name, or the main one.
+pub fn screen(monitor: isize) -> Option<desk::Screen> {
+    let all = desk::screens();
+    all.iter().find(|s| s.monitor == monitor).or(all.first()).copied()
+}
+
 fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
     if hub.read(cx).demo {
         return hub.update(cx, |h, cx| {
@@ -273,12 +325,14 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
             cx.notify();
         });
     }
-    let screens = desk::screens();
-    let Some(s) = screens.iter().find(|s| s.monitor == monitor).or(screens.first()).copied() else { return };
+    if let Panel::Peek(id) = panel {
+        return cards::show(hub, id, x, monitor, cx);
+    }
+    let Some(s) = screen(monitor) else { return };
     hub.update(cx, |h, _| h.screen = ((s.all[2] - s.all[0]) as f32 / s.scale, (s.all[3] - s.all[1]) as f32 / s.scale));
     let spot = spot(hub.read(cx), &panel, x, s);
     let shape = shape(&panel);
-    let focus = !matches!(panel, Panel::Peek(_) | Panel::Song) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
+    let focus = !matches!(panel, Panel::Song) && !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst);
     let (me, what) = (hub.clone(), panel.clone());
     hub.update(cx, |hub, cx| {
         hub.open = Some(Open { panel: panel.clone(), monitor, x, window: None });
@@ -348,8 +402,7 @@ fn open(hub: &Entity<Hub>, panel: Panel, x: f32, monitor: isize, cx: &mut App) {
 
 /// The Windows key was pressed alone: the menu opens where the pointer is.
 pub fn start_key(hub: &Entity<Hub>, cx: &mut App) {
-    let mut p = POINT::default();
-    unsafe { _ = GetCursorPos(&mut p) };
+    let p = desk::pointer();
     let screens = desk::screens();
     let on = |s: &&desk::Screen| p.x >= s.all[0] && p.x < s.all[2] && p.y >= s.all[1] && p.y < s.all[3];
     if let Some(s) = screens.iter().find(on).or(screens.first()) {
@@ -361,9 +414,8 @@ pub fn start_key(hub: &Entity<Hub>, cx: &mut App) {
 pub fn pointer_inside(hub: &Entity<Hub>, cx: &mut App) -> bool {
     let Some(w) = hub.read(cx).open.as_ref().and_then(|o| o.window) else { return false };
     w.update(cx, |_, window, _| unsafe {
-        let (mut p, mut r) = (POINT::default(), Default::default());
+        let (p, mut r) = (desk::pointer(), Default::default());
         let Some(h) = hwnd(window) else { return false };
-        _ = GetCursorPos(&mut p);
         // The way from the bar to the panel counts, too.
         GetWindowRect(h, &mut r).is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
     })

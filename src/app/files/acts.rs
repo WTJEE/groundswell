@@ -5,7 +5,7 @@ use super::store::{PICTURE, TEXT};
 use super::{Ask, Files, Note, Tab, Undo, Wish, Word, plain};
 use crate::app::{away, demo};
 use crate::sys::act::{self, Before, Done, Job};
-use crate::sys::folder::{By, DIR, fold};
+use crate::sys::folder::{By, DIR, LINK, fold};
 use crate::sys::{ask, paste, thread};
 use crate::ui::*;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,8 @@ pub enum Act {
     Unpin(PathBuf),
     Terminal,
     Properties,
+    /// Those of a place that is not in the list.
+    About(PathBuf),
     More,
     Back,
     Forward,
@@ -48,8 +50,13 @@ pub enum Act {
     Find,
     /// On all drives.
     FindAll,
+    /// In what is written in files.
+    FindInside,
+    /// The folder a find is in.
+    Whereabouts,
     Grid(bool),
     Hidden,
+    Sizes,
     Sort(By),
     /// Larger or smaller.
     Text(i32),
@@ -75,6 +82,7 @@ pub fn of_key(key: &str, m: Modifiers, typing: bool) -> Option<Act> {
             "tab" => Act::NextTab(if m.shift { -1 } else { 1 }),
             "l" => Act::Path,
             "f" => Act::Find,
+            "g" => Act::FindInside,
             "h" => Act::Hidden,
             "1" => Act::Grid(false),
             "2" => Act::Grid(true),
@@ -195,7 +203,10 @@ impl Files {
 
     fn one(&self) -> Option<PathBuf> {
         let t = self.tab();
-        (t.picked.len() == 1).then(|| t.picked.iter().next().map(|i| t.folder.path(i as usize))).flatten()
+        match t.once()[..] {
+            [i] => Some(t.folder.path(i as usize)),
+            _ => None,
+        }
     }
 
     /// While the preview is open, everything is about the file in it and no other. Says
@@ -217,12 +228,12 @@ impl Files {
     }
 
     pub fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        let menu = self.menu.take();
         if !self.mind_look(&act, cx) {
             return;
         }
         // These hand the names to other programs, which would take another file.
-        if matches!(act, Act::Copy | Act::Cut | Act::OpenWith | Act::Terminal | Act::Properties | Act::More)
+        if matches!(act, Act::Copy | Act::Cut | Act::OpenWith | Act::Terminal | Act::More)
             && let Some(why) = act::refused(&self.tab().paths())
         {
             return self.say(why, true, cx);
@@ -308,24 +319,27 @@ impl Files {
                 self.outside("Terminal", cx, move |_, _| ask::terminal(to));
             }
             Act::OpenWith => {
-                if let Some(p) = self.one() {
-                    self.outside("Open with", cx, move |h, say| ask::open_with(h, p, say));
+                if let (Some(p), Some(menu)) = (self.one(), menu) {
+                    self.ask_others(menu, Some(p), window);
                 }
             }
             Act::Properties => {
-                let mut paths = paths();
-                if paths.is_empty() {
-                    paths.push(self.here());
+                let t = self.tab();
+                let picked: Vec<_> = t.once().into_iter().map(|i| i as usize).collect();
+                match picked.is_empty() {
+                    true => self.about(vec![(self.here(), true, false)], None, window, cx),
+                    false => {
+                        let all = picked.iter().map(|i| (t.folder.path(*i), t.folder.items[*i].is(DIR), t.folder.items[*i].is(LINK))).collect();
+                        self.about(all, Some(picked[0]), window, cx);
+                    }
                 }
-                self.outside("Properties", cx, move |h, say| ask::properties(h, paths, say));
             }
             Act::More => {
-                let (mut paths, folder) = (paths(), self.here());
-                if paths.is_empty() {
-                    paths.push(folder.clone());
+                if let Some(menu) = menu {
+                    self.ask_others(menu, None, window);
                 }
-                self.outside("The menu of Windows", cx, move |h, say| ask::menu(h, paths, folder, say));
             }
+            Act::About(path) => self.about(vec![(path, true, false)], None, window, cx),
             Act::Back => self.travel(false, window, cx),
             Act::Forward => self.travel(true, window, cx),
             Act::Up => {
@@ -336,6 +350,7 @@ impl Files {
             }
             Act::Refresh => {
                 self.gallery.empty(cx);
+                self.weigh(true);
                 if self.tab().deep() {
                     self.search(cx);
                 } else if let Some(r) = &self.tab().reader {
@@ -356,8 +371,15 @@ impl Files {
             Act::Go(path) => self.go(path, None, window, cx),
             Act::GoTab(path) => self.new_tab(path, false, window, cx),
             Act::Path => self.type_path(window, cx),
-            Act::Find => self.find(false, window, cx),
-            Act::FindAll => self.find(true, window, cx),
+            Act::Find => self.find(false, false, window, cx),
+            Act::FindAll => self.find(true, false, window, cx),
+            Act::FindInside => self.find(false, true, window, cx),
+            Act::Whereabouts => {
+                if let Some(up) = self.one().as_ref().and_then(|p| p.parent()).map(PathBuf::from) {
+                    let here = self.one();
+                    self.go(up, here, window, cx);
+                }
+            }
             Act::Grid(on) => {
                 let top = self.first_row();
                 self.store.grid = on;
@@ -368,6 +390,11 @@ impl Files {
                 self.store.hidden = !self.store.hidden;
                 self.keep(cx);
                 self.rearrange_all(cx);
+            }
+            Act::Sizes => {
+                self.store.sizes = !self.store.sizes;
+                self.keep(cx);
+                self.weigh(false);
             }
             Act::Sort(by) => {
                 // Finds leave the order in which they came.
@@ -395,7 +422,7 @@ impl Files {
     }
 
     /// Something that opens a window of another program. Tests only say so.
-    fn outside(&mut self, what: &str, cx: &mut Context<Self>, f: impl FnOnce(isize, ask::Say)) {
+    pub fn outside(&mut self, what: &str, cx: &mut Context<Self>, f: impl FnOnce(isize, ask::Say)) {
         if away() || demo() {
             return self.say(format!("{what} would open now"), false, cx);
         }
@@ -426,12 +453,22 @@ impl Files {
     /// Opens what is selected: folders in here or in tabs, files with their programs.
     fn open(&mut self, tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
         let t = self.tab();
-        let (folders, files): (Vec<u32>, Vec<u32>) = t.picked.iter().partition(|i| t.folder.items[*i as usize].is(DIR));
+        let (folders, files): (Vec<u32>, Vec<u32>) = t.once().into_iter().partition(|i| t.folder.items[*i as usize].is(DIR));
         let path = |i: &u32| t.folder.path(*i as usize);
         let (folders, files): (Vec<_>, Vec<_>) = (folders.iter().take(12).map(path).collect(), files.iter().take(12).map(path).collect());
         if let ([one], [], false) = (&folders[..], &files[..], tabs) {
             let one = one.clone();
             return self.go(one, None, window, cx);
+        }
+        // A find with Ctrl shows where it is.
+        if let ([], [one], true) = (&folders[..], &files[..], tabs)
+            && let Some(up) = one.parent()
+            && self.tab().deep()
+        {
+            let one = one.clone();
+            self.new_tab(up.into(), true, window, cx);
+            self.tab_mut().wait = Some(Wish { paths: vec![one], name: false, until: None });
+            return;
         }
         folders.into_iter().for_each(|f| self.new_tab(f, false, window, cx));
         for f in files {
@@ -459,6 +496,10 @@ impl Files {
 
     pub fn done(&mut self, (id, picks): (u64, u64), job: Job, done: Done, undoing: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         crate::sys::places::refresh();
+        for c in &done.changes {
+            crate::sys::weigh::stale(&c.from);
+            crate::sys::weigh::stale(&c.to);
+        }
         let mut can_undo = None;
         if undoing.is_none() && !done.changes.is_empty() && !matches!(job, Job::Erase(_)) {
             let undo = back(&job, &done);
@@ -509,7 +550,14 @@ impl Files {
 impl Tab {
     /// The full paths of what is selected, in the order they are shown.
     pub fn paths(&self) -> Vec<PathBuf> {
-        self.rows.shown.iter().filter(|i| self.picked.has(**i)).map(|i| self.folder.path(*i as usize)).collect()
+        self.once().into_iter().map(|i| self.folder.path(i as usize)).collect()
+    }
+
+    /// What is selected, and of several lines of one file only the first.
+    pub fn once(&self) -> Vec<u32> {
+        let mut seen = std::collections::HashSet::new();
+        let several = !self.folder.lines.is_empty();
+        self.rows.shown.iter().copied().filter(|i| self.picked.has(*i) && (!several || seen.insert(self.folder.key(*i as usize)))).collect()
     }
 }
 
@@ -533,6 +581,7 @@ mod tests {
             assert_eq!(of_key(key, m(mods), true), None, "{key}");
         }
         assert_eq!(of_key("w", m("c"), true), Some(Act::CloseTab));
+        assert_eq!([of_key("g", m("c"), true), of_key("f", m("cs"), true)], [Some(Act::FindInside), Some(Act::FindAll)]);
         assert_ne!(Act::Sort(By::Name), Act::Sort(By::Size));
     }
 

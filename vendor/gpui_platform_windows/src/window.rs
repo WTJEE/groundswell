@@ -1063,7 +1063,12 @@ impl PlatformWindow for WindowsWindow {
 
     /// GPUI put a frame off, or another one is due.
     fn schedule_frame(&self) {
-        crate::calm::wake();
+        // Windows never paints one that is hidden or minimized, so it would ask again and again
+        // for as long as it is. Being shown is a message, and that wakes the thread.
+        let hwnd = self.inner.hwnd;
+        if unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+            crate::calm::wake();
+        }
     }
 
     fn draw(&self, scene: &Scene) {

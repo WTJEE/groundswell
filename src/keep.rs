@@ -50,6 +50,10 @@ pub struct Keep {
     pub win_key: bool,
     /// Our Files stand in for the Explorer: with the Windows key and E, its icon, and folders.
     pub win_e: bool,
+    /// Our Tasks stand in for the Task Manager: with Ctrl, Shift and Escape, and its icon.
+    pub win_t: bool,
+    /// Alt+Tab opens our switcher.
+    pub alt_tab: bool,
     pub look: Look,
     pub shots: Shots,
 }
@@ -75,7 +79,7 @@ impl Default for Shots {
 
 impl Default for Keep {
     fn default() -> Self {
-        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, win_e: true, look: Look::default(), shots: Shots::default() }
+        Self { pins: None, tasks: vec![], plans: vec![], win_key: true, win_e: true, win_t: true, alt_tab: true, look: Look::default(), shots: Shots::default() }
     }
 }
 

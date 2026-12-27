@@ -1,5 +1,6 @@
 //! The preview on Space: what is in a file, without opening it.
 
+use crate::app::glyph::For;
 use super::kinds::Group;
 use super::menu::panel;
 use super::*;
@@ -9,16 +10,15 @@ use crate::sys::{Pixels as Bits, com_shell, icons};
 use std::io::Read;
 use std::sync::Mutex;
 
-/// More of a text than this is not read.
+/// More of a text than this is not read, unless a find is further down.
 const MOST: u64 = 200 << 10;
+const FAR: u64 = 16 << 20;
 
 /// What a thread found out about the file.
 pub enum Part {
     Picture(Bits),
     /// Lines, and whether there is more.
     Text(Vec<SharedString>, bool),
-    /// Files and bytes in a folder so far, and whether that is all.
-    Inside(usize, u64, bool),
     Nothing,
 }
 
@@ -33,11 +33,21 @@ pub struct Look {
     pub path: PathBuf,
     item: Item,
     turn: u64,
+    /// The line somebody was looking for.
+    line: Option<u32>,
     shows: Shows,
-    inside: Option<(usize, u64, bool)>,
     /// Set when nobody wants to know any more.
     stop: Arc<AtomicBool>,
     scroll: UniformListScrollHandle,
+}
+
+impl Look {
+    /// Brings the line into the middle.
+    fn reveal(&self) {
+        if let (Some(n), Shows::Text(all, _)) = (self.line, &self.shows) {
+            self.scroll.scroll_to_item((n as usize - 1).min(all.len().saturating_sub(1)), ScrollStrategy::Center);
+        }
+    }
 }
 
 impl Drop for Look {
@@ -65,10 +75,11 @@ fn lines(bytes: &[u8]) -> Option<Vec<SharedString>> {
     Some(text.lines().map(|l| l.chars().take(400).collect::<String>().replace('\t', "    ").replace(|c: char| c.is_control(), "").into()).collect())
 }
 
-fn read_text(path: &Path) -> Option<Part> {
+fn read_text(path: &Path, line: Option<u32>) -> Option<Part> {
+    let most = if line.is_some() { FAR } else { MOST };
     let mut bytes = vec![];
-    std::fs::File::open(folder::real(path)).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
-    let more = bytes.len() as u64 == MOST;
+    std::fs::File::open(folder::real(path)).ok()?.take(most).read_to_end(&mut bytes).ok()?;
+    let more = bytes.len() as u64 == most;
     Some(Part::Text(lines(&bytes)?, more))
 }
 
@@ -98,7 +109,14 @@ impl Files {
         let t = self.tab();
         let Some(i) = t.cursor.map(|i| i as usize).filter(|i| *i < t.folder.items.len()) else { return };
         let (path, item, ext) = (t.folder.path(i), t.folder.items[i], t.folder.ext(i).to_string());
-        if self.look.as_ref().is_some_and(|l| l.path == path) {
+        let line = t.folder.lines.get(i).map(|l| l.number);
+        if let Some(l) = self.look.as_mut().filter(|l| l.path == path) {
+            // Another line of the same file.
+            if line != l.line && line.is_some() {
+                l.line = line;
+                l.reveal();
+                cx.notify();
+            }
             return;
         }
         let (turn, side) = {
@@ -112,46 +130,32 @@ impl Files {
         let stop = Arc::new(AtomicBool::new(false));
         // The last picture stays until the next one is there.
         let old = self.look.as_mut().map(|l| std::mem::replace(&mut l.shows, Shows::Waiting));
-        self.look = Some(Look { path: path.clone(), item, turn, shows: old.unwrap_or(Shows::Waiting), inside: None, stop: stop.clone(), scroll: UniformListScrollHandle::new() });
+        self.look = Some(Look { path: path.clone(), item, turn, line, shows: old.unwrap_or(Shows::Waiting), stop: stop.clone(), scroll: UniformListScrollHandle::new() });
         cx.notify();
+        // The folder in the preview comes first, and then the others go on.
+        if item.is(DIR) && !item.is(LINK) && !super::super::demo() {
+            self.weigher.want(vec![path.clone()], false);
+        }
         let tx = self.tx.clone();
         let demo = super::super::demo();
         thread("preview", move || {
             let tell = |part| _ = tx.send_blocking(Word::Look(turn, part));
             if item.is(DIR) {
-                tell(Part::Nothing);
-                if demo || item.is(LINK) {
-                    return;
-                }
-                let begun = Instant::now();
-                let sum = Mutex::new((0, 0, Duration::from_millis(80)));
-                folder::walk(&path, &stop, |_, f| {
-                    let mut s = sum.lock().unwrap_or_else(|e| e.into_inner());
-                    for it in f.items.iter().filter(|i| !i.is(DIR)) {
-                        s.0 += 1;
-                        s.1 += it.size;
-                    }
-                    if begun.elapsed() > s.2 {
-                        s.2 = begun.elapsed() + Duration::from_millis(120);
-                        tell(Part::Inside(s.0, s.1, false));
-                    }
-                });
-                let s = sum.into_inner().unwrap_or_else(|e| e.into_inner());
-                return tell(Part::Inside(s.0, s.1, true));
+                return tell(Part::Nothing);
             }
             let made = match kinds::group(&ext) {
                 // Reading it would download it.
                 _ if item.is(CLOUD) => None,
-                Group::Text if demo => lines(demo::TEXT.as_bytes()).map(|l| Part::Text(l, false)),
+                Group::Text if demo => lines(Some(demo::text(&plain(&path))).filter(|t| !t.is_empty()).unwrap_or(demo::TEXT).as_bytes()).map(|l| Part::Text(l, false)),
                 Group::Picture if demo => Some(Part::Picture(demo::picture(&plain(&path), side.min(1200)))),
                 _ if demo => None,
-                Group::Text => read_text(&path),
+                Group::Text => read_text(&path, line),
                 _ if folder::odd(&path) => None,
                 _ if kinds::has_inside(&ext) => {
                     com_shell();
                     icons::thumbnail(&path.to_string_lossy(), side.clamp(256, 2048)).map(Part::Picture)
                 }
-                Group::Other | Group::Paper if !ext.is_empty() && kinds::name(&ext).ends_with(" file") || ext.is_empty() => read_text(&path),
+                Group::Other | Group::Paper if !ext.is_empty() && kinds::name(&ext).ends_with(" file") || ext.is_empty() => read_text(&path, line),
                 _ => None,
             };
             if !stop.load(Relaxed) {
@@ -168,15 +172,12 @@ impl Files {
                 Shows::Picture(dust::picture(p.w, p.h, Arc::try_unwrap(p.bgra).unwrap_or_else(|b| b.to_vec())), size)
             }
             Part::Text(t, more) => Shows::Text(Arc::new(t), more),
-            Part::Inside(n, bytes, end) => {
-                l.inside = Some((n, bytes, end));
-                return;
-            }
             Part::Nothing => Shows::Facts,
         };
         if let Shows::Picture(p, _) = std::mem::replace(&mut l.shows, new) {
             cx.drop_image(p, None);
         }
+        l.reveal();
     }
 
     pub fn shut_look(&mut self, cx: &mut Context<Self>) {
@@ -185,6 +186,7 @@ impl Files {
         {
             cx.drop_image(p, None);
         }
+        self.weigh(false);
         cx.notify();
     }
 
@@ -196,8 +198,9 @@ impl Files {
         let ext = l.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let dir = l.item.is(DIR);
         let mut facts = vec![if dir { "Folder".to_string() } else { kinds::name(&ext).into() }];
-        match l.inside {
-            Some((n, bytes, end)) => facts.push(format!("{}, {}{}", kinds::items(n), kinds::size(bytes), if end { "" } else { " so far" })),
+        match weigh::known(&l.path).filter(|_| dir) {
+            Some(w) if w.sure => facts.push(format!("{}, {}", kinds::items(w.files as usize), kinds::size(w.size))),
+            Some(w) => facts.push(format!("{} so far", kinds::size(w.size))),
             None if !dir => facts.push(kinds::size(l.item.size)),
             None => {}
         }
@@ -211,8 +214,8 @@ impl Files {
                 (w.max(360.), div().h(px(h.max(120.))).flex().items_center().justify_center().child(picture(p.clone(), 8.).w(px(w)).h(px(h))))
             }
             Shows::Text(text, more) => {
-                let (n, lines) = (text.len(), text.clone());
-                let list = uniform_list("text", n, move |rows, _, _| rows.map(|i| div().h(px(20.)).whitespace_nowrap().child(lines[i].clone())).collect::<Vec<_>>()).track_scroll(&l.scroll).size_full();
+                let (n, lines, mark) = (text.len(), text.clone(), l.line);
+                let list = uniform_list("text", n, move |rows, _, _| rows.map(|i| div().h(px(20.)).px(px(6.)).rounded(px(4.)).whitespace_nowrap().when(mark == Some(i as u32 + 1), |d| d.bg(blue().opacity(0.20)).text_color(rgb(0xDCE9FF))).child(lines[i].clone())).collect::<Vec<_>>()).track_scroll(&l.scroll).size_full();
                 let high = (n as f32 * 20. + 28.).clamp(120., most_h);
                 let body = div().h(px(high)).p(px(14.)).overflow_hidden().rounded(px(8.)).bg(rgb(0x0B0D10)).font_family("Consolas").text_size(pt(12.5)).text_color(ink(0.86)).child(list);
                 (most_w.min(860.), body.when(*more, |d| d.border_b_1().border_color(blue().opacity(0.6))))
@@ -222,9 +225,9 @@ impl Files {
                 let t = self.tab();
                 let at = t.cursor.map(|i| i as usize).filter(|i| *i < t.folder.items.len());
                 let f = t.folder.clone();
-                let picture = at.filter(|_| !dir).and_then(|i| self.gallery.icon(&f, i, true));
-                let symbol = picture.map_or_else(|| gallery::stand_in(dir, &ext, 84.), |p| crate::ui::picture(p, 0.).size(px(72.)).into_any_element());
-                (400., div().h(px(150.)).flex().items_center().justify_center().child(symbol))
+                let sign = self.sign(&l.path);
+                let picture = if dir { self.gallery.glyph(For::Folder(sign), 104.) } else { at.and_then(|i| self.gallery.icon(&f, i, true)) };
+                (400., div().h(px(150.)).flex().items_center().justify_center().children(picture.map(|p| crate::ui::picture(p, 0.).size(px(if dir { 104. } else { 72. })))))
             }
         };
         let Some(l) = &self.look else { return div().into_any_element() };

@@ -15,8 +15,6 @@ const REST: Duration = Duration::from_millis(80);
 /// Whose picture it is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Whose {
-    /// All files with this ending.
-    Kind(Box<str>),
     /// A program or a link, which has an icon of its own.
     Own(PathBuf),
     /// A thumbnail this large, of the file as it was at that time.
@@ -99,7 +97,6 @@ impl Painter {
                     let made = match &next {
                         // It would be the picture of another file.
                         Whose::Own(path) | Whose::Inside(path, ..) if odd(path) => None,
-                        Whose::Kind(ext) => icons::of_kind(ext, sizes).map(Picture::Icon),
                         Whose::Own(path) => icons::load(&path.to_string_lossy(), sizes).map(Picture::Icon),
                         Whose::Inside(path, _, side) => icons::thumbnail(&path.to_string_lossy(), *side).map(Picture::Inside),
                     };
@@ -134,7 +131,7 @@ mod tests {
 
     #[test]
     fn what_flies_past_is_left_alone() {
-        let (file, kind) = (|n: &str| Whose::Inside(n.into(), 0, 64), Whose::Kind("txt".into()));
+        let (file, kind) = (|n: &str| Whose::Inside(n.into(), 0, 64), Whose::Own("a.exe".into()));
         let (mut l, t) = (List::default(), Instant::now());
         l.want(vec![kind.clone(), file("a"), file("b")], t);
         // Icons at once, thumbnails after a rest.

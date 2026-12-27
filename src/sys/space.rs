@@ -354,7 +354,7 @@ pub fn drives() -> Vec<Drive> {
 pub type Stop = Arc<AtomicBool>;
 
 /// Lets everything else on the computer go first.
-fn step_back() {
+pub fn step_back() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }

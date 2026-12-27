@@ -3,11 +3,15 @@
 
 pub mod clean;
 pub mod files;
+pub mod glyph;
 mod parts;
 pub mod tasks;
 
-use crate::sys::{act, apps, wide};
+use crate::sea;
+use crate::sys::{act, apps, desk, doors, keys, wide};
+use crate::ui::living::Shore;
 use crate::ui::*;
+use std::time::Duration;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -24,13 +28,25 @@ pub fn all() -> impl Iterator<Item = apps::App> {
 
 /// The symbol of one of them, by the id Windows knows its windows by.
 pub fn symbol(id: &str) -> Option<&'static str> {
-    let name = id.strip_prefix("Groundswell.")?;
+    let name = instead(id).unwrap_or(id).strip_prefix("Groundswell.")?;
     ALL.iter().find(|a| a.1.eq_ignore_ascii_case(name)).map(|a| a.2)
 }
 
-/// Their icon: the symbol on a tile.
-pub fn tile(symbol: &str, side: f32) -> Div {
-    div().size(grown(side)).flex_none().flex().items_center().justify_center().rounded(grown(side * 0.27)).bg(blue().opacity(0.20)).child(icon(symbol, side * 0.66, blue()))
+/// Their icon.
+pub fn tile(symbol: &'static str, side: f32) -> impl IntoElement {
+    glyph::icon(glyph::For::Own(symbol), grown(side))
+}
+
+/// Which of ours stands in for a program of Windows, by its id or by what opens it.
+pub fn instead(what: &str) -> Option<&'static str> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if keys::WIN_E.load(Relaxed) && doors::is_explorer(what) {
+        Some("Groundswell.Files")
+    } else if keys::WIN_T.load(Relaxed) && doors::is_task_manager(what) {
+        Some("Groundswell.Tasks")
+    } else {
+        None
+    }
 }
 
 /// Starts one of them if the address is theirs.
@@ -59,6 +75,11 @@ pub fn demo() -> bool {
     std::env::args().any(|a| a == "--demo")
 }
 
+/// Whoever wants no waves on the bar wants none in the windows either.
+pub fn waves() -> bool {
+    demo() || crate::keep::Keep::load().look.waves > 0
+}
+
 /// The process behind one of the words in `ALL`.
 pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
     if let Some((_, name, _)) = ALL.iter().find(|a| a.0 == word) {
@@ -71,7 +92,12 @@ pub fn main(word: &str, rest: Vec<String>, cx: &mut App) {
         }
     }
     match word {
-        "--files" => open("Files", "folder", files::size(), cx, move |window, cx| cx.new(|cx| files::Files::new(rest.iter().find(|a| !a.starts_with("--")).cloned(), rest.iter().find_map(|a| a.strip_prefix("--find=")).map(str::to_string), window, cx)).into()),
+        "--files" => open("Files", "folder", files::size(), cx, move |window, cx| {
+            let folder = rest.iter().find(|a| !a.starts_with("--")).cloned();
+            // What to look for on all drives, or in the files of this folder.
+            let find = [("--find=", false), ("--inside=", true)].into_iter().find_map(|(word, inside)| Some((rest.iter().find_map(|a| a.strip_prefix(word))?.to_string(), inside)));
+            cx.new(|cx| files::Files::new(folder, find, window, cx)).into()
+        }),
         "--tasks" => open("Tasks", "gauge", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| tasks::Tasks::new(window, cx)).into()),
         _ => open("Cleaner", "trash", size(px(980.), px(660.)), cx, |window, cx| cx.new(|cx| clean::Clean::new(window, cx)).into()),
     }
@@ -96,7 +122,7 @@ fn open(title: &'static str, symbol: &'static str, size: Size<Pixels>, cx: &mut 
     };
     let window = cx.open_window(options, move |window, cx| {
         let body = body(window, cx);
-        cx.new(|_| Frame { title, symbol, body })
+        cx.new(|cx| Frame::new(title, symbol, body, window, cx))
     });
     // What is being copied goes on after the window is closed, and the process with it.
     cx.set_quit_mode(QuitMode::Explicit);
@@ -139,13 +165,70 @@ struct Frame {
     title: &'static str,
     symbol: &'static str,
     body: AnyView,
+    /// The dust at the foot, behind everything else. The graphics card draws it on a layer below
+    /// the window, and the window stays as it is.
+    waves: bool,
+    /// The size those waves were made for.
+    seen: Size<Pixels>,
+    /// Draws them where there is no such layer.
+    shore: Option<Entity<Shore>>,
 }
+
+impl Frame {
+    fn new(title: &'static str, symbol: &'static str, body: AnyView, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let waves = waves();
+        if waves {
+            sea::look(accent(), (1., 1.));
+            Self::mood(window);
+            cx.observe_window_activation(window, |_, window, _| Self::mood(window)).detach();
+            cx.spawn_in(window, async move |this, cx| {
+                let mut known = (true, false);
+                loop {
+                    let new = (sea::there(), sea::shown());
+                    let goes_on = this.update_in(cx, |_, window, cx| {
+                        Self::mood(window);
+                        if new != known {
+                            cx.notify();
+                        }
+                    });
+                    if goes_on.is_err() {
+                        return;
+                    }
+                    known = new;
+                    cx.background_executor().timer(Duration::from_millis(if new == (true, false) { 16 } else { 1000 })).await;
+                }
+            })
+            .detach();
+        }
+        Self { title, symbol, body, waves, seen: Size::default(), shore: None }
+    }
+
+    /// Nobody looks at a window behind others for its waves, or when nobody is there.
+    fn mood(window: &Window) {
+        sea::mood(2, !away() && (!window.is_window_active() || desk::idle() > 60), false);
+    }
+}
+
+/// How high the dust reaches.
+const SHORE: f32 = 150.0;
 
 /// Height of the title bar.
 pub const TOP: f32 = 42.0;
 
 impl Render for Frame {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.waves && sea::there() {
+            if let Some(h) = sheet::hwnd(window) {
+                sea::stand(sea::Place { bar: 0, window: h.0 as isize, scale: window.scale_factor(), high: SHORE, shore: true });
+            }
+            if std::mem::replace(&mut self.seen, window.viewport_size()) != window.viewport_size() {
+                sea::again();
+            }
+        } else if self.waves && self.shore.is_none() {
+            self.shore = Some(cx.new(|cx| Shore::new(SHORE, window, cx)));
+        }
+        // The layer brings the ground for its part of the window.
+        let dry = if self.waves && sea::shown() { SHORE - 2. } else { 0. };
         let b = |id: &'static str, area: WindowControlArea| {
             div()
                 .id(id)
@@ -158,27 +241,29 @@ impl Render for Frame {
                 .window_control_area(area)
                 .child(icon(id, 16., ink(0.8)))
         };
-        div()
+        let inside = div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
-            .bg(ground())
             .font_family("Inter")
             .text_size(pt(13.))
             .text_color(ink(TEXT))
             .when(!window.is_maximized(), |d| d.border_1().border_color(ink(0.08)))
+            .children(self.shore.clone().map(|s| div().absolute().left_0().right_0().bottom_0().h(px(SHORE)).opacity(0.75).child(s)))
             .child(
                 div()
                     .h(px(TOP))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().h_full().pl(px(14.)).flex().items_center().gap(px(9.)).window_control_area(WindowControlArea::Drag).child(icon(self.symbol, 17., blue())).child(div().font_weight(FontWeight::SEMIBOLD).child(self.title)))
+                    .child(div().flex_1().h_full().pl(px(14.)).flex().items_center().gap(px(9.)).window_control_area(WindowControlArea::Drag).child(glyph::icon(glyph::For::Own(self.symbol), px(20.))).child(div().font_weight(FontWeight::SEMIBOLD).child(self.title)))
                     .child(b("min", WindowControlArea::Min))
                     .child(b("max", WindowControlArea::Max))
                     .child(b("close", WindowControlArea::Close)),
             )
-            .child(div().flex_1().min_h_0().child(self.body.clone()))
+            .child(div().flex_1().min_h_0().relative().child(self.body.clone().cached(StyleRefinement::default().size_full())));
+        div().size_full().relative().child(div().absolute().top_0().left_0().right_0().bottom(px(dry)).bg(ground())).child(inside)
     }
 }
 

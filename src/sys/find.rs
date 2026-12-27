@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -80,7 +80,7 @@ fn is_end(b: u8) -> bool {
 }
 
 /// Whether this folder only holds what programs keep for themselves.
-fn is_junk(name: &[u8], up: u32) -> bool {
+pub fn is_junk(name: &[u8], up: u32) -> bool {
     const ALL: [&str; 12] = ["appdata", "programdata", "windows", "windows.old", "node_modules", "site-packages", "__pycache__", "target", "winsxs", "system volume information", "windowsapps", "vendor"];
     up & JUNK != 0 || matches!(name.first(), Some(b'.' | b'$')) || ALL.iter().any(|a| name.eq_ignore_ascii_case(a.as_bytes()))
 }
@@ -588,7 +588,7 @@ impl Volume {
 
     /// The best names that fit.
     fn find(&self, wanted: &Wanted, below: Option<u32>, hidden: bool, most: usize, stop: &AtomicBool) -> Vec<Hit> {
-        let search = Search { v: self, wanted, below, hidden, most, letter: Letter::of(wanted) };
+        let search = Search { v: self, wanted, below, hidden, most, letter: Letter::of(wanted), worst: AtomicU32::new(u32::MAX) };
         let pieces = |text: &[u8]| {
             const LONG: usize = 1 << 20;
             let mut cuts = vec![0];
@@ -624,8 +624,7 @@ impl Letter {
         // The usual letters in names of files, the most frequent one first.
         const OFTEN: &[u8] = b"etaionsrlcdmpu.gh_f-by01vk2w3x546879jzq";
         let seldom = |b: u8| if b >= 128 { 0 } else { OFTEN.iter().position(|o| *o == b).unwrap_or(OFTEN.len()) };
-        let words: Vec<Vec<u8>> = if wanted.pattern { wanted.text.split(|b| matches!(b, b'*' | b'?')).filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect() } else { wanted.words.clone() };
-        let (_, _, word, at) = words.into_iter().flat_map(|w| (0..w.len()).map(move |i| (seldom(w[i]), w.len(), w.clone(), i))).max()?;
+        let (_, _, word, at) = wanted.parts().into_iter().flat_map(|w| (0..w.len()).map(move |i| (seldom(w[i]), w.len(), w.clone(), i))).max()?;
         Some(Self { word, at })
     }
 }
@@ -637,6 +636,8 @@ struct Search<'a> {
     hidden: bool,
     most: usize,
     letter: Option<Letter>,
+    /// So many are at least this good already that nothing worse is needed.
+    worst: AtomicU32,
 }
 
 impl Search<'_> {
@@ -645,9 +646,10 @@ impl Search<'_> {
         let (mut out, mut small, mut dir) = (vec![], vec![], None);
         // The end of the last name that was looked at.
         let mut past = 0;
+        let only_files = !self.wanted.filter.exts.is_empty();
         let mut see = |begin: usize, end: usize| {
             let kind = text[end];
-            if kind > VEILED && !self.hidden {
+            if kind > VEILED && !self.hidden || matches!(kind, FOLDER | 4) && only_files {
                 return;
             }
             let name = &text[begin..end];
@@ -662,13 +664,18 @@ impl Search<'_> {
             };
             let Some(rank) = self.rank(bare) else { return };
             let at = from + begin as u32;
+            let own = (name.len() - marked.map_or(0, |i| i + 1)).min(0xFF) as u32;
+            // One letter is in nearly every name, and to know the folder of each takes longest.
+            if rank << 16 | own << 8 > self.worst.load(Relaxed) {
+                return;
+            }
             let Some((d, deep)) = self.dir_of(at, &mut dir) else { return };
-            let own = name.len() - marked.map_or(0, |i| i + 1);
             let junk = self.v.dir(d).up & JUNK != 0;
             // Of two that fit alike the shorter one is first, and then what is not so far down.
-            out.push(Hit { key: (rank + if junk { 8 } else { 0 }) << 16 | (own.min(0xFF) as u32) << 8 | deep, at, dir: d });
+            out.push(Hit { key: (rank + if junk { 8 } else { 0 }) << 16 | own << 8 | deep, at, dir: d });
             if out.len() > self.most * 2 + 1024 {
                 best(&mut out, self.most);
+                self.worst.fetch_min(out.iter().map(|h| h.key).max().unwrap_or(u32::MAX), Relaxed);
             }
         };
         let end_of = |i: usize| text[i..].iter().position(|b| is_end(*b)).map(|n| i + n);
@@ -815,9 +822,10 @@ impl Finder {
     pub fn find(&self, typed: &str, below: Option<&Path>, hidden: bool, most: usize, stop: &AtomicBool) -> Folder {
         let wanted = Wanted::new(typed);
         let mut out = Folder::new(below.unwrap_or(Path::new("")).into());
-        if wanted.text.is_empty() {
+        if wanted.text.is_empty() && wanted.filter.exts.is_empty() {
             return out;
         }
+        let each = wanted.each();
         let mut all: Vec<(Hit, usize)> = vec![];
         for (i, v) in self.volumes.iter().enumerate() {
             let root = match below {
@@ -827,7 +835,7 @@ impl Finder {
                 },
                 None => None,
             };
-            all.extend(v.find(&wanted, root, hidden, most, stop).into_iter().map(|h| (h, i)));
+            each.iter().for_each(|w| all.extend(v.find(w, root, hidden, most, stop).into_iter().map(|h| (h, i))));
         }
         all.par_sort_unstable();
         all.truncate(most);
@@ -1063,6 +1071,8 @@ mod tests {
         assert_eq!(p.short(found(&f, "final taxes", None)), [r"2024\taxes final.xlsx"]);
         assert_eq!(p.short(found(&f, "*.xlsx", None)), [r"2024\taxes final.xlsx"]);
         assert_eq!(p.short(found(&f, "node_m", None)), [r"a\node_modules"]);
+        assert_eq!(p.short(found(&f, "ext:xlsx,TXT", None)), [r"2024\taxes final.xlsx", r"a\b\reporter.txt", r"empty\漢字.txt", "Łódź plan.txt"]);
+        assert_eq!(p.short(found(&f, "report ext:.txt size:", None)), [r"a\b\reporter.txt"]);
         assert_eq!(p.short(found(&f, "noth", None)), ["nothing"]);
         assert_eq!(p.short(found(&f, "*", Some(&p.0.join("A").join("b")))), [r"A\b\reporter.txt"]);
         assert_eq!(found(&f, "", None).len(), 0);

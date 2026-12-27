@@ -1,7 +1,9 @@
 //! A made-up computer for public pictures. Nothing in here touches a disk.
 
 use crate::sys::Pixels;
-use crate::sys::folder::{DIR, Folder, Trouble, Wanted};
+use crate::sys::ask::Extra;
+use crate::sys::folder::{DIR, Folder, Line, Trouble, Wanted};
+use crate::sys::inside::{self, Seen};
 use crate::sys::places::{Drive, Place};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -62,11 +64,33 @@ pub fn read(path: &Path) -> Result<Folder, Trouble> {
         Err(_) if path == Path::new(r"C:\Users") => vec![("Ada", None, 1), ("Public", None, 9000)],
         Err(_) => vec![],
     };
+    let whole = weight(path);
+    crate::sys::weigh::teach(path, whole.0, whole.1, whole.2);
     for (name, kb, hours) in list {
         let size = kb.map_or(0, |k| k * 1024 + 317);
+        if kb.is_none() {
+            let (size, files, folders) = weight(&path.join(name));
+            crate::sys::weigh::teach(&path.join(name), size, files, folders);
+        }
         f.push(OsStr::new(""), OsStr::new(name), if kb.is_none() { DIR } else { 0 }, size, NOW - hours * HOUR - (name.len() as u64 * 7 % 60) * HOUR / 60);
     }
     Ok(f)
+}
+
+/// What a made-up folder holds: what is in it, or something if nobody wrote that down.
+fn weight(path: &Path) -> (u64, u32, u32) {
+    let list = path.strip_prefix(HOME).map(|b| entries(&b.to_string_lossy())).unwrap_or_default();
+    if list.is_empty() {
+        let seed = path.to_string_lossy().bytes().fold(11u32, |h, b| h.wrapping_mul(167).wrapping_add(b as u32 + 5)) % 1000;
+        return ((30e6 * 2f64.powf(seed as f64 / 110.)) as u64, seed * 13 + 4, seed / 3 + 1);
+    }
+    list.into_iter().fold((0, 0, 0), |all, (name, kb, _)| match kb {
+        Some(k) => (all.0 + k * 1024 + 317, all.1 + 1, all.2),
+        None => {
+            let w = weight(&path.join(name));
+            (all.0 + w.0, all.1 + w.1, all.2 + w.2 + 1)
+        }
+    })
 }
 
 /// Looks through the made-up folders.
@@ -77,7 +101,7 @@ pub fn search(root: &Path, typed: &str, tell: impl Fn(Arc<Folder>, bool)) {
         let Ok(f) = read(&root.join(&below)) else { continue };
         for (i, item) in f.items.iter().enumerate() {
             let name = f.name(i);
-            if wanted.fits(name.as_bytes(), &mut vec![]) {
+            if wanted.takes(&f, i, &mut vec![]) {
                 found.push(below.as_os_str(), OsStr::new(&*name), item.flags, item.size, item.time);
             }
             if item.is(DIR) {
@@ -86,6 +110,57 @@ pub fn search(root: &Path, typed: &str, tell: impl Fn(Arc<Folder>, bool)) {
         }
     }
     tell(Arc::new(found), true);
+}
+
+/// What is in a made-up file.
+pub fn text(name: &str) -> &'static str {
+    match name {
+        "Cargo.toml" => "[package]\nname = \"dust-shader\"\nversion = \"0.3.1\"\nedition = \"2024\"\ndescription = \"Dust in the beam of a lighthouse lamp\"\n\n[dependencies]\nwgpu = \"27\"\n",
+        "README.md" => "# dust-shader\n\nDraws the dust that drifts through the light of a lamp.\n\n## Use\n\n    cargo run --release -- --lamp 0.8\n\nThe lamp turns once in twelve seconds, like the real one.\n",
+        "build.rs" => "fn main() {\n    println!(\"cargo:rerun-if-changed=assets/lamp.wgsl\");\n    let lamp = std::fs::read_to_string(\"assets/lamp.wgsl\").expect(\"the lamp shader\");\n    assert!(lamp.contains(\"fn beam\"));\n}\n",
+        "Notes.md" => "# Notes\n\n- Call the keeper about the lamp before Friday\n- Return the ladder\n- Buy two litres of lamp oil and a wick\n",
+        "Packing list.txt" => "Boots\nHead lamp and batteries\nRope\nThermos\n",
+        "Reading list.md" => "- The Lamplighter's Year\n- Tides and how to read them\n- Optics for the patient\n",
+        "Timeline.csv" => "year,what\n1871,Foundation stone\n1874,First lamp lit\n1931,Lamp becomes electric\n1988,Last keeper leaves\n2026,Lamp repaired\n",
+        "Readme.md" => TEXT,
+        _ => "",
+    }
+}
+
+/// Looks into the made-up files.
+pub fn inside(root: &Path, typed: &str, seen: &Seen, tell: impl Fn(Option<Arc<Folder>>, bool)) {
+    let (needle, filter) = inside::wanted(typed);
+    let (mut found, mut list) = (Folder::new(root.into()), vec![std::path::PathBuf::new()]);
+    while let Some(below) = list.pop() {
+        let Ok(f) = read(&root.join(&below)) else { continue };
+        for (i, item) in f.items.iter().enumerate() {
+            let name = f.name(i);
+            if item.is(DIR) {
+                list.push(below.join(&*name));
+                continue;
+            }
+            let text = text(&name);
+            let to = if text.is_empty() { &seen.sealed } else { &seen.files };
+            to.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for (n, l) in text.lines().enumerate().filter(|_| filter.has(f.ext(i))) {
+                if needle.as_ref().is_some_and(|w| w.find(l.as_bytes(), 0).is_some()) {
+                    found.push(below.as_os_str(), OsStr::new(&*name), item.flags, item.size, item.time);
+                    found.lines.push(Line { number: n as u32 + 1, text: l.trim().into() });
+                }
+            }
+        }
+    }
+    tell(Some(Arc::new(found)), true);
+}
+
+/// What made-up programs offer.
+pub fn extras(open: bool) -> Vec<Extra> {
+    let line = |label: &str| Extra { label: label.into(), able: true, ..Default::default() };
+    let rule = || Extra { rule: true, ..Default::default() };
+    match open {
+        true => vec![line("Paper"), line("Harbour Editor"), Extra { below: vec![line("Swell"), line("Tide Notes")], ..line("More programs") }, rule(), line("Choose what always opens it…")],
+        false => vec![Extra { below: vec![line("Add to an archive…"), line("Pack as .zip")], ..line("Archive") }, line("Open in Harbour Editor"), rule(), Extra { below: vec![line("Bluetooth device"), line("Desktop (shortcut)")], ..line("Send to") }, line("Create a shortcut")],
+    }
 }
 
 /// A quiet landscape of dunes; each name gives another one.

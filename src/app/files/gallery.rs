@@ -3,6 +3,7 @@
 
 use super::kinds::{self, Group};
 use super::{Word, demo};
+use crate::app::glyph::{self, For};
 use crate::dust;
 use crate::sys::folder::{CLOUD, Folder};
 use crate::sys::icons::Sizes;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The size of icons in the list, and the largest in the grid, in points.
-pub const ICONS: (f32, f32) = (18., 72.);
+pub const ICONS: (f32, f32) = (20., 72.);
 /// Most bytes of pictures to keep.
 const ROOM: usize = 24 << 20;
 
@@ -26,7 +27,7 @@ struct Shown {
 
 pub struct Gallery {
     painter: Option<Painter>,
-    kinds: HashMap<Box<str>, Option<[Arc<RenderImage>; 2]>>,
+    drawer: SvgRenderer,
     others: HashMap<Whose, Shown>,
     bytes: usize,
     /// Goes up with every picture of the window.
@@ -36,10 +37,10 @@ pub struct Gallery {
 }
 
 impl Gallery {
-    pub fn new(scale: f32, tx: async_channel::Sender<Word>) -> Self {
+    pub fn new(scale: f32, drawer: SvgRenderer, tx: async_channel::Sender<Word>) -> Self {
         let sizes = Sizes((ICONS.0 * scale).round() as u32, (ICONS.1 * scale).round() as u32);
         let painter = Painter::start(sizes, move |whose, p| tx.send_blocking(Word::Picture(whose, p)).is_ok());
-        Self { painter: Some(painter), kinds: HashMap::new(), others: HashMap::new(), bytes: 0, turn: 0, wants: vec![], scale }
+        Self { painter: Some(painter), drawer, others: HashMap::new(), bytes: 0, turn: 0, wants: vec![], scale }
     }
 
     pub fn begin(&mut self) {
@@ -57,24 +58,18 @@ impl Gallery {
     /// The icon of an item, small or large.
     pub fn icon(&mut self, f: &Folder, i: usize, large: bool) -> Option<Arc<RenderImage>> {
         let ext = f.ext(i);
-        // The icons of Windows show which programs somebody uses.
-        if super::super::demo() {
-            return None;
-        }
-        if kinds::group(ext) == Group::Program {
-            return self.other(Whose::Own(f.path(i))).and_then(|s| s.pictures.as_ref()).map(|p| p[large as usize].clone());
-        }
-        match self.kinds.get(ext) {
-            Some(p) => p.as_ref().map(|p| p[large as usize].clone()),
-            None => {
-                let whose = Whose::Kind(ext.into());
-                if !self.wants.contains(&whose) {
-                    // Icons first: they are quick and stand for many files.
-                    self.wants.insert(0, whose);
-                }
-                None
+        // The icons of programs show which ones somebody uses.
+        if kinds::group(ext) == Group::Program && !super::super::demo() {
+            if let Some(p) = self.other(Whose::Own(f.path(i))).and_then(|s| s.pictures.as_ref()) {
+                return Some(p[large as usize].clone());
             }
         }
+        self.glyph(For::file(ext), if large { ICONS.1 } else { ICONS.0 })
+    }
+
+    /// One of our own icons, as large as this in points.
+    pub fn glyph(&self, what: For, side: f32) -> Option<Arc<RenderImage>> {
+        glyph::drawn(&self.drawer, what, (side * self.scale).round() as u32)
     }
 
     /// What a file looks like, and its width and height, if it looks like anything.
@@ -120,10 +115,6 @@ impl Gallery {
             }
             Picture::Nothing => (None, (0, 0), 0),
         };
-        if let Whose::Kind(ext) = whose {
-            self.kinds.insert(ext, pictures);
-            return;
-        }
         self.bytes += bytes;
         if let Some(old) = self.others.insert(whose, Shown { pictures, size, bytes, used: self.turn }) {
             self.bytes -= old.bytes;
@@ -163,20 +154,4 @@ pub fn fitted(p: Arc<RenderImage>, (w, h): (u32, u32), room: (f32, f32), scale: 
     let (w, h) = (w.max(1) as f32 / scale, h.max(1) as f32 / scale);
     let by = (room.0 / w).min(room.1 / h).min(1.);
     picture(p, round).w(px(w * by)).h(px(h * by)).flex_none()
-}
-
-/// The symbol for a folder in our own colours, or one for a file whose icon is on its way.
-pub fn stand_in(folder: bool, ext: &str, side: f32) -> AnyElement {
-    if folder {
-        return icon("folder-on", side, blue().opacity(0.9)).into_any_element();
-    }
-    let symbol = match kinds::group(ext) {
-        Group::Picture => "image",
-        Group::Video => "film",
-        Group::Sound => "songs",
-        Group::Text => "text",
-        Group::Program => "windows",
-        Group::Paper | Group::Other => "file",
-    };
-    icon(symbol, side, ink(0.55)).into_any_element()
 }

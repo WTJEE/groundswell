@@ -47,14 +47,11 @@ pub fn load(place: &str, sizes: Sizes) -> Option<Icon> {
     unsafe { icon(SHCreateItemFromParsingName(wide(place).ptr(), None).ok()?, sizes) }
 }
 
-/// The icon of all files with this ending. No such file has to exist.
-pub fn of_kind(ext: &str, sizes: Sizes) -> Option<Icon> {
-    unsafe {
-        let id = SHSimpleIDListFromPath(wide(&format!("C:\\file.{ext}")).ptr());
-        let item = SHCreateItemFromIDList(id);
-        ILFree(Some(id));
-        icon(item.ok()?, sizes)
-    }
+/// A picture that belongs to a menu.
+pub fn of_bitmap(bitmap: HBITMAP) -> Option<Pixels> {
+    let mut p = unsafe { pixels(bitmap) }?;
+    divide(&mut p);
+    Some(Pixels { w: p.width(), h: p.height(), bgra: Arc::new(p.into_raw()) })
 }
 
 /// What a file looks like inside, not wider or higher than this. Many kinds have no such picture.

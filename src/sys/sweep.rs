@@ -570,7 +570,8 @@ mod tests {
         y.file(r"e\IconCache_16.db");
         let (other, inside) = (y.file(r"e\settings.db"), y.file(r"e\thumbcache_x\a"));
         assert_eq!(found(&y.0.join("e"), how).1, 2);
-        assert_eq!(run(&y, &y.0.join("e"), how).1, 2);
+        let (_, files, stayed) = run(&y, &y.0.join("e"), how);
+        assert_eq!((files, stayed), (2, BTreeMap::new()));
         assert!(other.exists() && inside.exists());
     }
 

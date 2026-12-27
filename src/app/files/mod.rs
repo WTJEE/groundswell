@@ -4,6 +4,7 @@
 //! folder and its order; pictures, searches and changes of files come in the same way, as a
 //! `Word` through one channel.
 
+mod about;
 mod acts;
 mod demo;
 mod gallery;
@@ -20,7 +21,7 @@ use crate::sys::act::{Done, Job};
 use crate::sys::folder::{self, By, DIR, Folder, How, News, Reader, Rows, Trouble, fold};
 use crate::sys::pictures::{Picture, Whose};
 use crate::sys::places::{self, Drive, Place};
-use crate::sys::{find, mail, paste, thread};
+use crate::sys::{ask, find, inside, mail, paste, thread, weigh};
 use crate::ui::input::{InputEvent, TextInput};
 use crate::ui::*;
 use acts::{Act, of_key};
@@ -54,6 +55,8 @@ pub enum Word {
     Open(PathBuf),
     /// Drives whose names are still being collected.
     Missing(u64, u64, Vec<String>),
+    /// A search went on without finding more.
+    Going,
     /// Finds of a search after files were changed.
     Mended(u64, u64, Arc<Folder>, Rows),
     /// The pinned folders that were written, and those that all windows have together.
@@ -63,6 +66,11 @@ pub enum Word {
     Copied(Option<(HashSet<PathBuf>, u32)>, String, bool),
     Paste(u64, paste::Files, u32, PathBuf),
     Look(u64, look::Part),
+    About(u64, about::Facts),
+    /// Folders weigh something else now, and whether that is all of it.
+    Weighed(bool),
+    /// What other programs offer in the menu with this number.
+    Extras(u64, Vec<ask::Extra>),
 }
 
 /// Where someone was in a folder.
@@ -88,6 +96,14 @@ struct Find {
     input: Entity<TextInput>,
     /// On all drives, and not only below this folder.
     everywhere: bool,
+    /// In what is written in files, and not in their names.
+    inside: bool,
+    /// What a search inside of files has seen so far.
+    seen: Arc<inside::Seen>,
+    /// The word itself, to show where it is in a line.
+    needle: Option<Arc<inside::Needle>>,
+    /// Waits for the next letter before it reads files.
+    soon: Task<()>,
     /// The best finds stand first, until somebody wants another order.
     best: bool,
     /// Drives that nobody has read yet.
@@ -159,6 +175,11 @@ pub struct Tab {
 impl Tab {
     fn deep(&self) -> bool {
         self.find.as_ref().is_some_and(|f| f.deep.is_some())
+    }
+
+    /// Whether the rows are lines out of files.
+    fn inside(&self) -> bool {
+        !self.folder.lines.is_empty() || self.find.as_ref().is_some_and(|f| f.inside && f.deep.is_some())
     }
 
     fn label(&self) -> SharedString {
@@ -272,7 +293,11 @@ pub struct Files {
     rename: Option<Rename>,
     menu: Option<menu::Open>,
     ask: Option<Ask>,
+    /// Pictures that other programs put into the menu.
+    signs: Vec<Arc<RenderImage>>,
     look: Option<look::Look>,
+    about: Option<about::About>,
+    weigher: weigh::Weigher,
     note: Option<Note>,
     note_goes: Task<()>,
     saving: Task<()>,
@@ -356,8 +381,8 @@ fn time(what: impl FnOnce() -> String) {
 }
 
 impl Files {
-    /// `find` is what to look for on all drives at once.
-    pub fn new(folder: Option<String>, find: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `find` is what to look for at once: on all drives, or with true inside of files.
+    pub fn new(folder: Option<String>, find: Option<(String, bool)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let demo = super::demo();
         let mut store = if demo { Store { pinned: demo::pinned(), ..Default::default() } } else { Store::load() };
         if demo && std::env::args().any(|a| a == "--grid") {
@@ -392,7 +417,9 @@ impl Files {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let gallery = Gallery::new(window.scale_factor(), tx.clone());
+        let gallery = Gallery::new(window.scale_factor(), cx.svg_renderer(), tx.clone());
+        let weighed = tx.clone();
+        let weigher = weigh::Weigher::start(move |end| _ = weighed.send_blocking(Word::Weighed(end)));
         let mut me = Self {
             keeper: Arc::new(Keeper::new(&store)),
             store,
@@ -409,7 +436,10 @@ impl Files {
             rename: None,
             menu: None,
             ask: None,
+            signs: vec![],
             look: None,
+            about: None,
+            weigher,
             note: None,
             note_goes: Task::ready(()),
             saving: Task::ready(()),
@@ -445,8 +475,8 @@ impl Files {
             mail::listen(me.window, move |path| _ = tx.send_blocking(Word::Open(path)));
         }
         me.new_tab(start, true, window, cx);
-        if let Some(typed) = find {
-            me.find(true, window, cx);
+        if let Some((typed, inside)) = find {
+            me.find(!inside, inside, window, cx);
             if let Some(f) = &me.tab().find {
                 f.input.clone().update(cx, |i, cx| i.set_text(&typed, cx));
             }
@@ -461,6 +491,11 @@ impl Files {
 
     fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.now]
+    }
+
+    /// Whether pictures stand side by side. Lines out of files are always a list.
+    fn grid(&self) -> bool {
+        self.store.grid && !self.tab().inside()
     }
 
     /// How the contents of a tab are arranged now.
@@ -543,6 +578,7 @@ impl Files {
         self.now = at.min(self.tabs.len() - 1);
         self.quiet(window, cx);
         window.set_window_title(&format!("{} - Files", self.tab().label()));
+        self.weigh(false);
         cx.notify();
     }
 
@@ -561,6 +597,7 @@ impl Files {
         self.rename = None;
         self.menu = None;
         self.hold = None;
+        self.about = None;
         self.shut_look(cx);
         window.focus(&self.focus, cx);
     }
@@ -648,6 +685,9 @@ impl Files {
                             self.rearrange(at, cx);
                         }
                         self.settle(at, window, cx);
+                        if at == self.now && end {
+                            self.weigh(false);
+                        }
                     }
                     // Somebody typed or dropped the path of a file.
                     News::Trouble(Trouble::File) if self.tabs[at].path.parent().is_some() => {
@@ -696,6 +736,8 @@ impl Files {
                     f.missing = drives;
                 }
             }
+            // The window is drawn anew after each word.
+            Word::Going => {}
             Word::Mended(id, turn, folder, rows) => {
                 let Some(at) = self.tabs.iter().position(|t| t.id == id && t.turn == turn) else { return };
                 self.shows(at, folder, rows, cx);
@@ -743,6 +785,15 @@ impl Files {
                 }
             }
             Word::Look(turn, part) => self.look_part(turn, part, cx),
+            Word::About(turn, facts) => self.about_facts(turn, facts),
+            Word::Weighed(end) => {
+                // Only once all is known, so that nothing runs away below the pointer.
+                if end && self.sort_of(self.tab()).by == By::Size {
+                    self.tab_mut().sorted = None;
+                    self.rearrange(self.now, cx);
+                }
+            }
+            Word::Extras(turn, all) => self.others(turn, all, cx),
             Word::Pinned(mine, all) => {
                 // Unless it was changed again, which is written in a moment.
                 if self.store.pinned == mine {
@@ -772,8 +823,10 @@ impl Files {
             }
             self.off = None;
             let same = |i: Option<u32>| {
-                let key = old.key(i.filter(|i| (*i as usize) < old.items.len())? as usize);
-                (0..folder.items.len()).find(|n| folder.key(*n) == key).map(|n| n as u32)
+                let i = i.filter(|i| (*i as usize) < old.items.len())? as usize;
+                let same = |n: &usize| folder.whose(*n) == old.whose(i);
+                // More finds stand behind the ones before.
+                Some(i).filter(|i| *i < folder.items.len()).filter(same).or_else(|| (0..folder.items.len()).find(same)).map(|n| n as u32)
             };
             // Where something was deleted, the arrow keys go on from its place.
             let near = || Some(*rows.shown.get(t.row_of(t.cursor?)?.min(rows.shown.len().checked_sub(1)?))?);
@@ -893,7 +946,7 @@ impl Files {
     }
 
     fn reveal_in(&self, tab: usize, row: usize, how: ScrollStrategy) {
-        let columns = if self.store.grid { self.columns.max(1) } else { 1 };
+        let columns = if self.grid() { self.columns.max(1) } else { 1 };
         self.tabs[tab].scroll.scroll_to_item(row / columns, how);
     }
 
@@ -977,16 +1030,20 @@ impl Files {
         cx.notify();
     }
 
-    fn find(&mut self, everywhere: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn find(&mut self, everywhere: bool, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let label = if inside { "Find in files" } else { "Find files" };
         if let Some(f) = &mut self.tab_mut().find {
-            let (focus, other) = (f.input.read(cx).focus.clone(), std::mem::replace(&mut f.everywhere, everywhere) != everywhere);
-            window.focus(&focus, cx);
+            let other = (f.everywhere, f.inside) != (everywhere, inside);
+            (f.everywhere, f.inside) = (everywhere, inside);
+            let input = f.input.clone();
+            input.update(cx, |i, _| i.placeholder(label));
+            window.focus(&input.read(cx).focus.clone(), cx);
             if other {
                 self.asked(window, cx);
             }
             return;
         }
-        let input = cx.new(|cx| TextInput::new("Find files", false, cx));
+        let input = cx.new(|cx| TextInput::new(label, false, cx));
         window.focus(&input.read(cx).focus.clone(), cx);
         let heard = cx.subscribe_in(&input, window, |this, input, e: &InputEvent, window, cx| match e {
             InputEvent::Changed => this.asked(window, cx),
@@ -999,7 +1056,7 @@ impl Files {
             }
             InputEvent::Escape => this.shut_find(window, cx),
         });
-        self.tab_mut().find = Some(Find { input, everywhere, best: false, missing: vec![], deep: None, going: false, typed: String::new(), late: vec![], _heard: heard });
+        self.tab_mut().find = Some(Find { input, everywhere, inside, seen: Arc::default(), needle: None, soon: Task::ready(()), best: false, missing: vec![], deep: None, going: false, typed: String::new(), late: vec![], _heard: heard });
         cx.notify();
     }
 
@@ -1007,7 +1064,27 @@ impl Files {
     fn asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.now;
         let Some(f) = &self.tab().find else { return };
-        let (text, everywhere) = (f.input.read(cx).text().trim().to_string(), f.everywhere);
+        let (text, everywhere, inside) = (f.input.read(cx).text().trim().to_string(), f.everywhere, f.inside);
+        if inside {
+            // What was looked for is over with the first other letter.
+            if let Some(stop) = &f.deep {
+                stop.store(true, Relaxed);
+            }
+            self.tab_mut().turn += 1;
+            if inside::wanted(&text).0.is_some_and(|n| n.len() > 1) {
+                let soon = cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(110)).await;
+                    _ = this.update(cx, |this, cx| if this.now == now && this.tab().find.as_ref().is_some_and(|f| f.inside) { this.search(cx) });
+                });
+                if let Some(f) = &mut self.tab_mut().find {
+                    f.soon = soon;
+                }
+                return cx.notify();
+            }
+        }
+        if let Some(f) = &mut self.tab_mut().find {
+            f.soon = Task::ready(());
+        }
         if everywhere && !text.is_empty() {
             // The names of all drives are at hand, so every letter gets its answer.
             return self.search(cx);
@@ -1025,7 +1102,7 @@ impl Files {
                 self.tab_mut().find = Some(f);
             }
         }
-        self.tab_mut().typed = text;
+        self.tab_mut().typed = if inside { String::new() } else { text };
         self.rearrange(now, cx);
         cx.notify();
     }
@@ -1068,7 +1145,11 @@ impl Files {
         let stop = Arc::new(AtomicBool::new(false));
         f.deep = Some(stop.clone());
         f.going = true;
-        let everywhere = f.everywhere;
+        let (everywhere, inside) = (f.everywhere, f.inside);
+        f.soon = Task::ready(());
+        f.seen = Arc::default();
+        f.needle = if inside { inside::wanted(&typed).0.map(Arc::new) } else { None };
+        let seen = f.seen.clone();
         // Enter once more asks for all there are.
         let most = if everywhere && f.typed != typed { FIRST } else { folder::MOST };
         // Whoever chose an order for these finds keeps it while typing.
@@ -1082,7 +1163,7 @@ impl Files {
         t.wait = None;
         t.state = State::Part;
         t.top = None;
-        if everywhere && again {
+        if (everywhere || inside) && again {
             // The old finds stay for the blink until the new ones are there.
             t.fresh = true;
         } else {
@@ -1108,6 +1189,19 @@ impl Files {
                 _ = tx.send_blocking(Word::Found(id, turn, found, rows, sort, end));
             };
             let first = if best { folder::Sort { by: By::Best, down: false } } else { own };
+            if inside {
+                let tell = |f: Option<Arc<Folder>>, end| match f {
+                    Some(f) => sorted(f, end, first),
+                    None => _ = tx.send_blocking(Word::Going),
+                };
+                return if super::demo() { demo::inside(&root, &typed, &seen, tell) } else { inside::search(&root, &typed, hidden, &stop, &seen, tell) };
+            }
+            let wanted = folder::Wanted::new(&typed);
+            let filter = &wanted.filter;
+            // Sizes and dates are not among the names, so more of these have to be looked at.
+            let most = if filter.facts() { folder::MOST } else { most };
+            // Only by size or date: that is known where the folders themselves are read.
+            let nameless = wanted.text.is_empty() && filter.exts.is_empty();
             if super::demo() {
                 return demo::search(&root, &typed, |f, end| sorted(f, end, first));
             }
@@ -1123,17 +1217,17 @@ impl Files {
                 let below = (!everywhere).then_some(&*root);
                 if let Some(f) = names.as_mut() {
                     // What was known before is there at once. What is new follows.
-                    if everywhere && !asked {
+                    if everywhere && !asked && !filter.facts() {
                         sorted(Arc::new(f.find(&typed, below, hidden, most, &stop)), false, first);
                     }
                     f.refresh();
-                    if everywhere || f.knows(&root) {
+                    if everywhere || f.knows(&root) && !nameless {
                         let found = f.find(&typed, below, hidden, most, &stop);
                         drop(names);
-                        if found.items.len() > FIRST {
+                        if found.items.len() > FIRST && !filter.facts() {
                             sorted(Arc::new(found.clone()), false, first);
                         }
-                        let found = folder::facts(&found, &stop);
+                        let found = folder::facts(&found, filter, &stop, |so_far| if filter.facts() { sorted(Arc::new(so_far.clone()), false, first) });
                         if everywhere && stop.load(Relaxed) {
                             return;
                         }
@@ -1165,7 +1259,7 @@ impl Files {
                 }
             }
             // Where nobody tells what changes, all folders are looked through.
-            let known = find::OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.knows(&root));
+            let known = !nameless && find::OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|f| f.knows(&root));
             if !known {
                 folder::search(&root, &typed, hidden, &stop, |f, end| sorted(f, end, own));
             }
@@ -1182,6 +1276,8 @@ impl Files {
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() || self.ask.take().is_some() || self.hold.take().is_some() {
+        } else if self.about.is_some() {
+            self.shut_about(cx);
         } else if self.look.is_some() {
             self.shut_look(cx);
         } else if self.tab().find.is_some() {
@@ -1210,6 +1306,12 @@ impl Files {
             cx.notify();
             return cx.stop_propagation();
         }
+        if self.about.is_some() {
+            if matches!(key, "escape" | "enter" | "space") {
+                self.shut_about(cx);
+            }
+            return cx.stop_propagation();
+        }
         let typing = !self.focus.is_focused(window);
         if typing && !matches!(key, "down" | "up") && of_key(key, m, true).is_none() {
             return;
@@ -1228,7 +1330,7 @@ impl Files {
     /// Keys that move the selection or look for a name.
     fn walk(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        let (grid, columns, page) = (self.store.grid, if self.store.grid { self.columns as isize } else { 1 }, self.page() as isize);
+        let (grid, columns, page) = (self.grid(), if self.grid() { self.columns as isize } else { 1 }, self.page() as isize);
         let by = match e.keystroke.key.as_str() {
             "down" => columns,
             "up" => -columns,
@@ -1287,7 +1389,7 @@ impl Files {
         if !more || self.jump.0.is_empty() {
             self.jump.0.push_str(&c);
         }
-        let wanted = folder::Wanted::new(&self.jump.0);
+        let wanted = folder::Wanted::words(&self.jump.0);
         let t = self.tab_mut();
         let n = t.rows.shown.len();
         let from = t.cursor.and_then(|c| t.row_of(c)).map_or(0, |r| r + more as usize);

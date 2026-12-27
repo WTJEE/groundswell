@@ -218,7 +218,7 @@ impl Fence {
     pub fn take(&self, path: &[u16]) -> Result<Taken, Why> {
         plain(Path::new(&disk::plain(path)))?;
         // Without sharing this fails as soon as anyone else has it open.
-        let held = disk::open(path, DELETE.0 | LOOK, FILE_SHARE_MODE(0)).map_err(|e| Why::from(&e))?;
+        let held = patiently(|| disk::open(path, DELETE.0 | LOOK, FILE_SHARE_MODE(0)).map_err(|e| Why::from(&e)), |r| matches!(r, Err(Why::InUse)))?;
         if leads_away(&held)? {
             return Err(Why::Link);
         }
@@ -260,8 +260,26 @@ pub fn allowed() -> bool {
     cfg!(test) || only().is_some() || !crate::app::away() && !crate::app::demo()
 }
 
+/// Asks again when something seems to be in use. The virus scanner of Windows looks into a file
+/// at the moment it is opened, which was measured to take about 16 ms, and that is no use of it.
+fn patiently<T>(ask: impl Fn() -> T, used: impl Fn(&T) -> bool) -> T {
+    let mut r = ask();
+    for wait in [15, 40] {
+        if !used(&r) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        r = ask();
+    }
+    r
+}
+
 /// Whether any other program has a file open. Asking this disturbs nobody.
 pub fn in_use(path: &[u16]) -> bool {
+    patiently(|| used_now(path), |used| *used)
+}
+
+fn used_now(path: &[u16]) -> bool {
     windows::core::link!("ntdll.dll" "system" fn NtQueryInformationFile(file: HANDLE, status: *mut [usize; 2], out: *mut c_void, size: u32, class: i32) -> NTSTATUS);
     const PROCESS_IDS_USING_FILE: i32 = 47;
     let Ok(held) = disk::open(path, LOOK, disk::SHARED) else { return true };

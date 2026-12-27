@@ -1,5 +1,6 @@
 //! The menu: programs, files and the way out.
 
+use crate::app::glyph;
 use super::input::{InputEvent, TextInput};
 use super::living::{Kind, Living};
 use super::grown as px;
@@ -202,6 +203,11 @@ impl Start {
 
     fn picture(&self, e: &Entry, size: f32, cx: &App) -> AnyElement {
         let hub = self.hub.read(cx);
+        if let Entry::File(h) = e
+            && let Some(what) = glyph::For::document(&h.path)
+        {
+            return glyph::icon(what, px(size)).into_any_element();
+        }
         let (pair, symbol) = match e {
             Entry::App(p) => (hub.icon(&p.id, Some(&p.open)), "windows"),
             Entry::File(h) => (hub.icon(&h.path, Some(&h.path)), "file"),

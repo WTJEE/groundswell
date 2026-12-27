@@ -5,6 +5,7 @@ use super::{Event, Tx, com_shell, thread, wide};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -130,6 +131,50 @@ fn cloak(hwnd: HWND) -> Option<u32> {
     }
 }
 
+/// A trial can be told to show only windows of some programs, so that nobody else is in its
+/// pictures. Those may hide from every other taskbar.
+fn only() -> Option<&'static [u32]> {
+    static ONLY: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    ONLY.get_or_init(|| std::env::var("GROUNDSWELL_ONLY").ok().filter(|_| super::desk::looking_only()).map(|v| v.split(',').filter_map(|p| p.parse().ok()).collect())).as_deref()
+}
+
+/// Whether the window has a place on our bar.
+fn listed(hwnd: HWND) -> bool {
+    let Some(only) = only() else { return shown(hwnd) };
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        only.contains(&pid) && IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0
+    }
+}
+
+/// The windows that were used, the latest first, and all of them from top to bottom.
+static USED: Mutex<Vec<isize>> = Mutex::new(vec![]);
+static STACK: Mutex<Vec<isize>> = Mutex::new(vec![]);
+
+/// The window that a dialog belongs to, or the window itself.
+fn owner(h: HWND) -> isize {
+    unsafe { GetAncestor(h, GA_ROOTOWNER) }.0 as isize
+}
+
+fn used(h: HWND) {
+    let h = owner(h);
+    let mut all = USED.lock().unwrap();
+    all.retain(|u| *u != h);
+    all.insert(0, h);
+    all.truncate(300);
+}
+
+/// The open windows in the order in which they were used, and the one in use.
+pub fn latest(windows: &[Win]) -> (Vec<isize>, isize) {
+    let front = unsafe { GetForegroundWindow() };
+    let there: Vec<isize> = windows.iter().map(|w| w.hwnd).filter(|h| unsafe { IsWindow(Some(hwnd(*h))) }.as_bool()).collect();
+    if there.contains(&owner(front)) {
+        used(front);
+    }
+    (crate::turns::order(&there, &USED.lock().unwrap(), &STACK.lock().unwrap()), owner(front))
+}
+
 struct Watcher {
     resolver: Option<IApplicationResolver>,
     known: HashMap<isize, (String, String)>,
@@ -138,13 +183,14 @@ struct Watcher {
 impl Watcher {
     fn look(&mut self) -> Desktop {
         unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
-            if shown(hwnd) {
+            if listed(hwnd) {
                 unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(hwnd);
             }
             true.into()
         }
         let mut found: Vec<HWND> = vec![];
         unsafe { _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize)) };
+        *STACK.lock().unwrap() = found.iter().map(|h| h.0 as isize).collect();
         // Top to bottom would change all the time; the handle stays.
         found.sort_by_key(|h| h.0 as isize);
         self.known.retain(|h, _| found.iter().any(|f| f.0 as isize == *h));
@@ -156,7 +202,10 @@ impl Watcher {
             })
             .collect();
         let front = unsafe { GetForegroundWindow() };
-        Desktop { windows, front: front.0 as isize, full: fills_screen(front).into_iter().collect() }
+        // What the user of the computer plays is no matter of a trial with windows of its own.
+        let full = fills_screen(front).filter(|_| only().is_none());
+        super::tab::FULL.store(full.is_some(), std::sync::atomic::Ordering::SeqCst);
+        Desktop { windows, front: front.0 as isize, full: full.into_iter().collect() }
     }
 }
 
@@ -201,6 +250,9 @@ const SOON: usize = 7;
 unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
     if (object != 0 || child != 0) && event != EVENT_SYSTEM_FOREGROUND || hwnd.is_invalid() {
         return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        used(hwnd);
     }
     // Only windows of their own matter, not the parts inside them.
     if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd && event != EVENT_OBJECT_DESTROY {
@@ -270,8 +322,14 @@ pub fn show(h: isize) {
     unsafe {
         let h = hwnd(h);
         if IsIconic(h).as_bool() {
-            _ = ShowWindowAsync(h, SW_RESTORE);
+            // Windows of programs that run as administrator only listen to Windows itself.
+            if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
+                SwitchToThisWindow(h, true);
+            }
         }
+        // One with an open question gets that to the front.
+        let top = GetLastActivePopup(h);
+        let h = if IsWindowVisible(top).as_bool() { top } else { h };
         if !SetForegroundWindow(h).as_bool() {
             // Windows only lets the program that got the last key do this.
             let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: flags, dwExtraInfo: super::keys::OWN, ..Default::default() } } };
@@ -303,9 +361,13 @@ pub fn open(what: &str, elevated: bool) {
     }
     let what = what.to_string();
     thread("open", move || {
-        // The Explorer means our Files, if that is wanted.
-        let ours = !elevated && super::keys::WIN_E.load(std::sync::atomic::Ordering::Relaxed) && super::doors::is_explorer(&what);
-        if crate::app::start(if ours { "groundswell:--files --front" } else { &what }) {
+        // The Explorer and the Task Manager mean ours, if that is wanted.
+        let ours = match crate::app::instead(&what).filter(|_| !elevated) {
+            Some("Groundswell.Files") => "groundswell:--files --front",
+            Some(_) => "groundswell:--tasks --front",
+            None => &what,
+        };
+        if crate::app::start(ours) {
             return;
         }
         com_shell();

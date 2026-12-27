@@ -35,6 +35,46 @@ pub fn looking_only() -> bool {
     TRIAL.load(SeqCst)
 }
 
+/// Tells a trial where the pointer is supposed to be, so that a test needs nobody's mouse.
+pub const PRETEND: u32 = WM_APP + 0x51;
+pub const HANG: u32 = WM_APP + 0x53;
+static POINTER: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+pub fn pretend(x: i32, y: i32) {
+    *POINTER.lock().unwrap() = Some((x, y));
+}
+
+pub fn pretends() -> bool {
+    looking_only() && POINTER.lock().unwrap().is_some()
+}
+
+/// Where the pointer is, in pixels of the screen.
+pub fn pointer() -> POINT {
+    let mut p = POINT::default();
+    match looking_only().then(|| *POINTER.lock().unwrap()).flatten() {
+        Some((x, y)) => p = POINT { x, y },
+        None => unsafe { _ = GetCursorPos(&mut p) },
+    }
+    p
+}
+
+/// The screen a window is on, or the main one.
+pub fn screen_of(window: isize) -> Option<Screen> {
+    let on = unsafe { MonitorFromWindow(HWND(window as *mut c_void), MONITOR_DEFAULTTOPRIMARY) }.0 as isize;
+    let all = screens();
+    all.iter().find(|s| s.monitor == on).or(all.first()).copied()
+}
+
+/// Whether the pointer is over one of our bars.
+pub fn on_bar() -> bool {
+    let p = pointer();
+    OURS.lock().unwrap().iter().any(|h| unsafe {
+        let mut r = RECT::default();
+        let h = HWND(*h as *mut c_void);
+        IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    })
+}
+
 /// Whether a game or a film has the whole screen, or somebody gives a talk.
 pub fn playing() -> bool {
     use windows::Win32::UI::Shell::*;
@@ -394,7 +434,10 @@ pub fn screens() -> Vec<Screen> {
         }
     }
     if TRIAL.load(SeqCst) {
-        return vec![Screen { monitor: 0, scale: 1.0, all: [-9000, 0, -7080, 1080], top: 1080 - HIGH.load(SeqCst) as i32, more: HIGH.load(SeqCst) as i32, main: true }];
+        // As many as wanted, side by side.
+        let many = std::env::var("GROUNDSWELL_SCREENS").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let high = HIGH.load(SeqCst) as i32;
+        return (0..many).map(|i| Screen { monitor: i as isize, scale: 1.0, all: [-9000 - 1920 * i, 0, -7080 - 1920 * i, 1080], top: 1080 - high, more: high, main: i == 0 }).collect();
     }
     let mut out: Vec<Screen> = vec![];
     unsafe { _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize)) };

@@ -1,6 +1,7 @@
 //! What is in a folder, read as fast as Windows gives it and kept in as little memory as
 //! it needs: all names in one piece, and 32 bytes for each file.
 
+use super::filter::Filter;
 use super::{thread, wide};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -48,6 +49,13 @@ impl Item {
     }
 }
 
+/// A line in a file, for finds inside of files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub number: u32,
+    pub text: Arc<str>,
+}
+
 /// A folder and everything in it, or finds from many folders below it.
 #[derive(Clone, Debug, Default)]
 pub struct Folder {
@@ -57,13 +65,15 @@ pub struct Folder {
     pub items: Vec<Item>,
     /// All endings in here, in small letters. The first one is none.
     pub exts: Vec<Box<str>>,
+    /// For finds inside of files: the line each item stands for. A file may come several times.
+    pub lines: Vec<Line>,
     known: HashMap<Box<str>, u16>,
 }
 
 /// Only what can be seen counts.
 impl PartialEq for Folder {
     fn eq(&self, o: &Self) -> bool {
-        self.path == o.path && self.items == o.items && self.names == o.names
+        self.path == o.path && self.items == o.items && self.names == o.names && self.lines == o.lines
     }
 }
 
@@ -117,13 +127,23 @@ impl Folder {
         self.bytes(i)
     }
 
+    /// The same, and which line of it.
+    pub fn whose(&self, i: usize) -> (&[u8], u32) {
+        (self.bytes(i), self.lines.get(i).map_or(0, |l| l.number))
+    }
+
     pub fn name(&self, i: usize) -> Cow<'_, str> {
         String::from_utf8_lossy(self.leaf(i))
     }
 
-    fn os_name(&self, i: usize) -> &OsStr {
+    pub fn os_name(&self, i: usize) -> &OsStr {
         // SAFETY: the bytes came from an OsStr and were only cut where one began or ended.
         unsafe { OsStr::from_encoded_bytes_unchecked(self.leaf(i)) }
+    }
+
+    fn os_below(&self, i: usize) -> &OsStr {
+        // SAFETY: as in `os_name`.
+        unsafe { OsStr::from_encoded_bytes_unchecked(&self.bytes(i)[..(self.items[i].leaf as usize).saturating_sub(1)]) }
     }
 
     /// The folder a find is in, seen from the one that was searched.
@@ -151,9 +171,24 @@ impl Folder {
         small.starts_with(&typed.text)
     }
 
-    fn copy(&mut self, from: &Folder, i: usize, below: &OsStr) {
-        let it = from.items[i];
+    pub fn copy(&mut self, from: &Folder, i: usize, below: &OsStr) {
+        let (it, n) = (from.items[i], self.items.len());
         self.push(below, from.os_name(i), it.flags, it.size, it.time);
+        if let Some(l) = from.lines.get(i).filter(|_| self.items.len() > n) {
+            self.lines.push(l.clone());
+        }
+    }
+
+    /// Finds of the same kind that others made, behind these.
+    pub fn join(&mut self, other: &Folder) {
+        (0..other.items.len()).for_each(|i| self.copy(other, i, other.os_below(i)));
+    }
+
+    /// The same finds in another order.
+    pub fn ordered(&self, order: impl IntoIterator<Item = usize>) -> Self {
+        let mut out = Self::new(self.path.clone());
+        order.into_iter().for_each(|i| out.copy(self, i, self.os_below(i)));
+        out
     }
 }
 
@@ -198,8 +233,19 @@ impl From<io::Error> for Trouble {
 }
 
 /// Reads a folder. `so_far` sees it after each part and may end the reading.
-pub fn read(path: &Path, mut so_far: impl FnMut(&Folder) -> bool) -> Result<Folder, Trouble> {
-    const ROOM: usize = 256 << 10;
+pub fn read(path: &Path, so_far: impl FnMut(&Folder) -> bool) -> Result<Folder, Trouble> {
+    // Searches read thousands of folders, one after the other.
+    thread_local!(static KEPT: RefCell<Vec<u64>> = const { RefCell::new(vec![]) });
+    let mut room = KEPT.take();
+    room.resize(ROOM / 8, 0);
+    let out = read_with(&mut room, path, so_far);
+    KEPT.set(room);
+    out
+}
+
+const ROOM: usize = 256 << 10;
+
+fn read_with(room: &mut [u64], path: &Path, mut so_far: impl FnMut(&Folder) -> bool) -> Result<Folder, Trouble> {
     let mut all = Folder::new(path.into());
     // Lets everyone else go on using the folder.
     let dir = std::fs::OpenOptions::new()
@@ -207,7 +253,6 @@ pub fn read(path: &Path, mut so_far: impl FnMut(&Folder) -> bool) -> Result<Fold
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(real(path))?;
-    let mut room = vec![0u64; ROOM / 8];
     // The first part is small, so that there is something to see at once.
     let mut take = 64 << 10;
     loop {
@@ -384,6 +429,7 @@ pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
                 }
                 By::Date => it.time,
                 By::Kind => kinds[it.ext as usize] as u64,
+                By::Size if it.is(DIR) => super::weigh::known(&f.path(i as usize)).map_or(0, |w| w.size),
                 By::Size => it.size,
             };
             (!it.is(DIR), first, i)
@@ -392,7 +438,7 @@ pub fn order(f: &Folder, sort: Sort) -> Vec<u32> {
     let turn = |o: Ordering| if sort.down { o.reverse() } else { o };
     all.par_sort_unstable_by(|a, b| {
         let names = || key(a.2).cmp(key(b.2)).then_with(|| f.bytes(a.2 as usize).cmp(f.bytes(b.2 as usize)));
-        a.0.cmp(&b.0).then_with(|| turn(a.1.cmp(&b.1))).then_with(|| if sort.by == By::Name { turn(names()) } else { names() })
+        a.0.cmp(&b.0).then_with(|| turn(a.1.cmp(&b.1))).then_with(|| if sort.by == By::Name { turn(names()) } else { names() }).then(a.2.cmp(&b.2))
     });
     all.into_iter().map(|a| a.2).collect()
 }
@@ -402,14 +448,48 @@ pub struct Wanted {
     pub text: Vec<u8>,
     pub words: Vec<Vec<u8>>,
     pub pattern: bool,
+    pub filter: Filter,
+    /// The endings of the filter as they stand in names.
+    ends: Vec<Vec<u8>>,
 }
 
 impl Wanted {
     pub fn new(typed: &str) -> Self {
+        let (words, filter) = Filter::split(typed, false);
+        let ends = filter.exts.iter().map(|e| {
+            let mut small = vec![];
+            bare(format!(".{e}").as_bytes(), &mut small);
+            small
+        });
+        Self { ends: ends.collect(), filter, ..Self::words(&words) }
+    }
+
+    /// Without filters.
+    pub fn words(typed: &str) -> Self {
         let mut text = vec![];
         bare(typed.trim().as_bytes(), &mut text);
         let words = text.split(|b| *b == b' ').filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
-        Self { pattern: text.contains(&b'*') || text.contains(&b'?'), words, text }
+        Self { pattern: text.contains(&b'*') || text.contains(&b'?'), words, text, filter: Filter::default(), ends: vec![] }
+    }
+
+    /// Whether everything fits.
+    pub fn none(&self) -> bool {
+        self.text.is_empty() && self.filter.none()
+    }
+
+    /// The same for each of the endings alone, which are looked for like words.
+    pub fn each(&self) -> Vec<Self> {
+        let one = |ends: Vec<Vec<u8>>| Self { text: self.text.clone(), words: self.words.clone(), pattern: self.pattern, filter: self.filter.clone(), ends };
+        if self.ends.is_empty() { vec![one(vec![])] } else { self.ends.iter().map(|e| one(vec![e.clone()])).collect() }
+    }
+
+    /// The parts of which every name that fits has all.
+    pub fn parts(&self) -> Vec<Vec<u8>> {
+        let mut all: Vec<Vec<u8>> = if self.pattern { self.text.split(|b| matches!(b, b'*' | b'?')).filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect() } else { self.words.clone() };
+        if let [one] = &self.ends[..] {
+            all.push(one.clone());
+        }
+        all
     }
 
     pub fn fits(&self, name: &[u8], small: &mut Vec<u8>) -> bool {
@@ -419,7 +499,13 @@ impl Wanted {
 
     /// The same for a name in small bare letters.
     pub fn fits_bare(&self, name: &[u8]) -> bool {
-        if self.pattern { glob(&self.text, name) } else { self.words.iter().all(|w| place(w, name, 0).is_some()) }
+        (self.ends.is_empty() || self.ends.iter().any(|e| name.len() > e.len() && name.ends_with(e))) && if self.pattern { glob(&self.text, name) } else { self.words.iter().all(|w| place(w, name, 0).is_some()) }
+    }
+
+    /// The same with size and date.
+    pub fn takes(&self, f: &Folder, i: usize, small: &mut Vec<u8>) -> bool {
+        let it = &f.items[i];
+        self.filter.fits(it.is(DIR), it.size, it.time) && self.fits(f.leaf(i), small)
     }
 }
 
@@ -455,14 +541,14 @@ fn glob(pattern: &[u8], name: &[u8]) -> bool {
 /// The part of `order` that is shown.
 pub fn shown(f: &Folder, order: &[u32], hidden: bool, typed: &str) -> Vec<u32> {
     let wanted = Wanted::new(typed);
-    if hidden && wanted.text.is_empty() {
+    if hidden && wanted.none() {
         return order.to_vec();
     }
     let parts: Vec<Vec<u32>> = order
         .par_chunks(8192)
         .map(|part| {
             let mut small = vec![];
-            part.iter().copied().filter(|i| (hidden || !f.items[*i as usize].is(HIDDEN)) && wanted.fits(f.leaf(*i as usize), &mut small)).collect()
+            part.iter().copied().filter(|i| (hidden || !f.items[*i as usize].is(HIDDEN)) && wanted.takes(f, *i as usize, &mut small)).collect()
         })
         .collect();
     parts.concat()
@@ -646,7 +732,8 @@ fn long(path: &Path) -> String {
     if path.as_os_str().len() < 240 && !odd(path) { path.to_string_lossy().into() } else { literal(path) }
 }
 
-fn literal(path: &Path) -> String {
+/// The path as Windows takes it without changing anything, however long it is.
+pub fn literal(path: &Path) -> String {
     let p = path.to_string_lossy().replace('/', "\\");
     if p.starts_with(r"\\?\") {
         return p;
@@ -699,7 +786,7 @@ pub fn search(root: &Path, typed: &str, hidden: bool, stop: &AtomicBool, tell: i
     let found = Mutex::new((Folder::new(root.into()), Duration::ZERO, 0));
     walk(root, stop, |below, f| {
         let mut small = vec![];
-        let hits: Vec<usize> = (0..f.items.len()).filter(|i| (hidden || !f.items[*i].is(HIDDEN)) && wanted.fits(f.leaf(*i), &mut small)).collect();
+        let hits: Vec<usize> = (0..f.items.len()).filter(|i| (hidden || !f.items[*i].is(HIDDEN)) && wanted.takes(f, *i, &mut small)).collect();
         let mut all = found.lock().unwrap_or_else(|e| e.into_inner());
         hits.into_iter().for_each(|i| all.0.copy(f, i, below));
         if all.0.items.len() >= MOST {
@@ -717,17 +804,41 @@ pub fn search(root: &Path, typed: &str, hidden: bool, stop: &AtomicBool, tell: i
     tell(Arc::new(found.into_inner().unwrap_or_else(|e| e.into_inner()).0), true);
 }
 
-/// Finds with their sizes and times. What is no longer there is left out.
-pub fn facts(f: &Folder, stop: &AtomicBool) -> Folder {
-    let all: Vec<Option<std::fs::Metadata>> = (0..f.items.len()).into_par_iter().map(|i| if stop.load(Relaxed) { None } else { std::fs::symlink_metadata(real(&f.path(i))).ok() }).collect();
+/// Finds with their sizes and times, as far as they fit the filter. What is no longer there is
+/// left out. `so_far` sees them now and then.
+pub fn facts(f: &Folder, filter: &Filter, stop: &AtomicBool, mut so_far: impl FnMut(&Folder)) -> Folder {
     let mut out = Folder::new(f.path.clone());
-    for (i, m) in all.into_iter().enumerate().filter_map(|(i, m)| Some((i, m?))) {
-        let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
-        // SAFETY: as in `Folder::path`.
-        let below = unsafe { OsStr::from_encoded_bytes_unchecked(&f.bytes(i)[..(f.items[i].leaf as usize).saturating_sub(1)]) };
-        out.push(below, f.os_name(i), flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
+    let all: Vec<usize> = (0..f.items.len()).collect();
+    let mut told = Instant::now();
+    for part in all.chunks(8192) {
+        let known: Vec<Option<(u8, u64, u64)>> = part.par_iter().map(|i| if stop.load(Relaxed) { None } else { fact(&real(&f.path(*i))) }).collect();
+        for (i, (flags, size, time)) in part.iter().zip(known).filter_map(|(i, k)| Some((*i, k?))) {
+            if filter.fits(flags & DIR != 0, size, time) {
+                out.push(f.os_below(i), f.os_name(i), flags, size, time);
+            }
+        }
+        if stop.load(Relaxed) {
+            break;
+        }
+        if told.elapsed() > Duration::from_millis(120) && part.last() != all.last() {
+            so_far(&out);
+            told = Instant::now();
+        }
     }
     out
+}
+
+/// Flags, size and time of one file, without opening it if that can be avoided.
+fn fact(p: &Path) -> Option<(u8, u64, u64)> {
+    let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
+    let plain = wide(&long(p));
+    let quick = p.to_str().is_some() && unsafe { GetFileAttributesExW(plain.ptr(), GetFileExInfoStandard, &raw mut d as *mut c_void) }.is_ok();
+    if quick && d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        let whole = |high: u32, low: u32| (high as u64) << 32 | low as u64;
+        return Some((flags(d.dwFileAttributes, 0), whole(d.nFileSizeHigh, d.nFileSizeLow), whole(d.ftLastWriteTime.dwHighDateTime, d.ftLastWriteTime.dwLowDateTime)));
+    }
+    let m = std::fs::symlink_metadata(p).ok()?;
+    Some((flags(m.file_attributes(), if m.file_type().is_symlink() { 0xA000_000C } else { 0 }), m.file_size(), m.last_write_time()))
 }
 
 /// Finds as they are after files were changed: `moved` says what went from where to where, and
@@ -737,7 +848,7 @@ pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
     let by_name: HashMap<String, &Path> = moved.iter().map(|(from, to)| (fold(from), to.as_path())).collect();
     let mut out = Folder::new(f.path.clone());
     let there: RefCell<HashSet<String>> = RefCell::default();
-    let add = |out: &mut Folder, p: &Path| {
+    let add = |out: &mut Folder, p: &Path, line: Option<&Line>| {
         let (Some(name), Some(up)) = (p.file_name(), p.parent()) else { return };
         let up = up.to_string_lossy();
         // Letters of another size may take another number of bytes, so this counts them.
@@ -746,9 +857,13 @@ pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
             return;
         }
         let Ok(m) = std::fs::symlink_metadata(real(p)) else { return };
-        if there.borrow_mut().insert(fold(p)) {
-            let tag = if m.file_type().is_symlink() { 0xA000_000C } else { 0 };
+        let new = there.borrow_mut().insert(fold(p));
+        if new && wanted.filter.fits(m.is_dir(), m.file_size(), m.last_write_time()) || line.is_some() {
+            let (tag, n) = (if m.file_type().is_symlink() { 0xA000_000C } else { 0 }, out.items.len());
             out.push(OsStr::new(below.trim_start_matches('\\')), name, flags(m.file_attributes(), tag), m.file_size(), m.last_write_time());
+            if let Some(l) = line.filter(|_| out.items.len() > n) {
+                out.lines.push(l.clone());
+            }
         }
     };
     for i in 0..f.items.len() {
@@ -758,16 +873,17 @@ pub fn mend(f: &Folder, typed: &str, moved: &[(PathBuf, PathBuf)]) -> Folder {
         match gone {
             None => {
                 there.borrow_mut().insert(fold(&p));
-                out.copy(f, i, OsStr::new(&*f.below(i)));
+                out.copy(f, i, f.os_below(i));
             }
             Some((_, to)) if to.as_os_str().is_empty() => {}
-            Some((a, to)) => add(&mut out, &p.strip_prefix(a).map_or_else(|_| to.into(), |rest| if rest.as_os_str().is_empty() { to.into() } else { to.join(rest) })),
+            Some((a, to)) => add(&mut out, &p.strip_prefix(a).map_or_else(|_| to.into(), |rest| if rest.as_os_str().is_empty() { to.into() } else { to.join(rest) }), f.lines.get(i)),
         }
     }
     let mut small = vec![];
-    for (_, to) in moved {
+    // Finds inside of files were found by what is in them, not by their names.
+    for (_, to) in moved.iter().filter(|_| f.lines.is_empty()) {
         if to.file_name().is_some_and(|n| wanted.fits(n.as_encoded_bytes(), &mut small)) {
-            add(&mut out, to);
+            add(&mut out, to, None);
         }
     }
     out
@@ -816,6 +932,33 @@ mod tests {
         let f = folder(&[("b", HIDDEN, 0, 0), ("ab", 0, 0, 0), ("c", 0, 0, 0)]);
         assert_eq!(shown(&f, &[0, 1, 2], false, ""), [1, 2]);
         assert_eq!(shown(&f, &[0, 1, 2], true, "b"), [0, 1]);
+    }
+
+    #[test]
+    fn filters_go_with_the_words() {
+        let f = folder(&[("report.pdf", 0, 5000, 0), ("report.txt", 0, 10, 0), ("reports", DIR, 0, 0), ("Łan.TXT", 0, 9000, 0)]);
+        let of = |typed| shown(&f, &[0, 1, 2, 3], false, typed);
+        assert_eq!([of("report ext:pdf,txt"), of("size:>4kb"), of("ext:txt size:<1kb"), of("lan ext:")], [vec![0, 1], vec![0, 3], vec![1], vec![3]]);
+        assert_eq!(of("ext:foo"), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn lines_follow_their_files() {
+        let root = std::env::temp_dir().join(format!("groundswell-lines-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join(r"b\new.txt"), "x").unwrap();
+        let mut f = Folder::new(root.clone());
+        for (name, number) in [("gone.txt", 1), ("old.txt", 2), ("old.txt", 7), ("stays.txt", 3)] {
+            f.push(OsStr::new("a"), OsStr::new(name), 0, 0, 0);
+            f.lines.push(Line { number, text: "x".into() });
+        }
+        let moved = [(root.join(r"a\gone.txt"), PathBuf::new()), (root.join(r"a\old.txt"), root.join(r"b\new.txt")), (PathBuf::new(), root.join(r"b\new.txt"))];
+        let m = mend(&f, "x", &moved);
+        let all: Vec<_> = (0..m.items.len()).map(|i| (String::from_utf8_lossy(m.key(i)).to_string(), m.whose(i).1)).collect();
+        assert_eq!(all, [(r"b\new.txt".into(), 2), (r"b\new.txt".into(), 7), (r"a\stays.txt".into(), 3)]);
+        // Two lines of one file are two finds, and stay in their order.
+        assert_eq!(order(&m, Sort { by: By::Name, down: false }), [0, 1, 2]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

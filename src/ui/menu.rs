@@ -19,7 +19,7 @@ pub struct Menu {
 
 pub fn size(hub: &Hub, target: &Option<String>) -> (f32, f32) {
     let (rows, lines) = match target {
-        None => (11, 2),
+        None => (12, 2),
         Some(id) => match hub.group(id).map_or(0, |g| g.windows.len()) {
             0 => (3, 0),
             n => (n.min(MOST) + 4, 2),
@@ -104,7 +104,7 @@ impl Menu {
 
     fn bar(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hub = self.hub.read(cx);
-        let (boot, key, e) = (hub.starts_with_windows, hub.keep.win_key, hub.keep.win_e);
+        let (boot, key, e, t, alt) = (hub.starts_with_windows, hub.keep.win_key, hub.keep.win_e, hub.keep.win_t, hub.keep.alt_tab);
         vec![
             row("look", Some("sliders"), "Make it yours").on_click(cx.listener(|this, _, _, cx| {
                 let Some((x, monitor)) = this.hub.read(cx).open.as_ref().map(|o| (o.x, o.monitor)) else { return };
@@ -122,6 +122,8 @@ impl Menu {
             check("boot", "power", "Start with Windows", boot).on_click(self.act(cx, move |h, cx| h.start_with_windows(!boot, cx))).into_any_element(),
             check("key", "windows", "Windows key opens the menu", key).on_click(self.act(cx, move |h, cx| h.use_win_key(!key, cx))).into_any_element(),
             check("explore", "folder", "Files instead of File Explorer", e).on_click(self.act(cx, move |h, cx| h.use_win_e(!e, cx))).into_any_element(),
+            check("manage", "gauge", "Tasks instead of Task Manager", t).on_click(self.act(cx, move |h, cx| h.use_win_t(!t, cx))).into_any_element(),
+            check("switch", "grid", "Alt+Tab shows our previews", alt).on_click(self.act(cx, move |h, cx| h.use_alt_tab(!alt, cx))).into_any_element(),
             row("tray", Some("expand"), "Show the Windows taskbar").on_click(cx.listener(|this, _, _, cx| {
                 close(&this.hub, cx);
                 sheet::reveal(&this.hub, cx);

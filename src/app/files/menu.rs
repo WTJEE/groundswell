@@ -1,10 +1,13 @@
 //! What opens above the list: menus, the question before deleting for good, and the preview.
 
 use super::*;
-use crate::app::demo;
+use crate::app::{away, demo};
+use crate::dust;
+use crate::sys::ask::Extra;
 use crate::sys::folder::By;
+use std::sync::mpsc;
 
-const WIDE: f32 = 248.0;
+const WIDE: f32 = 252.0;
 
 pub enum Line {
     /// Symbol, words, the key for it, what it does, and whether it can be done now.
@@ -13,6 +16,12 @@ pub enum Line {
     Check(&'static str, &'static str, Act, bool),
     /// Something with a size: its name, how large it is, and what makes it smaller and larger.
     Size(&'static str, String, Act, Act),
+    /// Something of another program, with its own picture.
+    Extra(Extra, Option<Arc<RenderImage>>),
+    /// Leads to the lines before.
+    Back(String),
+    /// Nothing to choose, only words.
+    Words(&'static str),
     Rule,
 }
 
@@ -20,11 +29,16 @@ pub struct Open {
     at: Point<Pixels>,
     lines: Vec<Line>,
     picked: Option<usize>,
+    /// The lines that were there before, the first ones first.
+    before: Vec<Vec<Line>>,
+    /// Which answer it waits for, and who hears what is chosen.
+    turn: u64,
+    choose: Option<mpsc::Sender<u32>>,
 }
 
 impl Open {
     pub fn new(at: Point<Pixels>, lines: Vec<Line>) -> Self {
-        Self { at, lines, picked: None }
+        Self { at, lines, picked: None, before: vec![], turn: 0, choose: None }
     }
 
     fn act(&self, i: usize) -> Option<Act> {
@@ -33,7 +47,21 @@ impl Open {
             _ => None,
         }
     }
+
+    /// Whether the keyboard stops at this line.
+    fn stops(&self, i: usize) -> bool {
+        self.act(i).is_some() || matches!(&self.lines[i], Line::Extra(Extra { able: true, .. }, _) | Line::Back(_))
+    }
+
+    fn go_back(&mut self) -> bool {
+        let Some(lines) = self.before.pop() else { return false };
+        (self.lines, self.picked) = (lines, None);
+        true
+    }
 }
+
+/// Stands at the end of a line that leads to more lines.
+const MORE: &str = "›";
 
 fn row(symbol: &'static str, label: &str, key: &'static str, act: Act) -> Line {
     Line::Row(symbol, label.into(), key, act, true)
@@ -54,7 +82,10 @@ impl Files {
         if dir {
             all.push(row("plus", "Open in a new tab", "Ctrl+Enter", Act::OpenTab));
         } else if one {
-            all.push(row("grid", "Open with…", "", Act::OpenWith));
+            all.push(row("outside", "Open with", MORE, Act::OpenWith));
+        }
+        if one && t.deep() {
+            all.push(row("folder", "Show in its folder", if dir { "" } else { "Ctrl+Enter" }, Act::Whereabouts));
         }
         if one {
             all.push(row("eye", "Preview", "Space", Act::Look));
@@ -77,7 +108,7 @@ impl Files {
             all.push(row("terminal", "Open in Terminal", "", Act::Terminal));
         }
         all.push(row("info", "Properties", "Alt+Enter", Act::Properties));
-        all.push(row("windows", "More options", "", Act::More));
+        all.push(row("grid", "More options", MORE, Act::More));
         all
     }
 
@@ -95,7 +126,7 @@ impl Files {
             row("link", "Copy the path", "Ctrl+Shift+C", Act::CopyPath),
             row("terminal", "Open in Terminal", "", Act::Terminal),
             row("info", "Properties", "Alt+Enter", Act::Properties),
-            row("windows", "More options", "", Act::More),
+            row("grid", "More options", MORE, Act::More),
         ]
     }
 
@@ -105,6 +136,7 @@ impl Files {
         if self.store.pinned.iter().any(|p| p == path) {
             all.extend([Line::Rule, self.pin_line(path)]);
         }
+        all.extend([Line::Rule, row("info", "Properties", "", Act::About(path.into()))]);
         all
     }
 
@@ -121,6 +153,7 @@ impl Files {
             sort(By::Size, "By size"),
             Line::Rule,
             Line::Check("eye", "Hidden files", Act::Hidden, s.hidden),
+            Line::Check("disk", "Folder sizes", Act::Sizes, s.sizes),
             Line::Size("Text", format!("{} %", s.text), Act::Text(-5), Act::Text(5)),
             Line::Size("Pictures", format!("{:.0}", s.picture), Act::Picture(-16), Act::Picture(16)),
         ]
@@ -136,7 +169,7 @@ impl Files {
                 let mut at = m.picked.unwrap_or(if key == "down" { n - 1 } else { 0 });
                 for _ in 0..n {
                     at = (at + by) % n;
-                    if m.act(at).is_some() {
+                    if m.stops(at) {
                         m.picked = Some(at);
                         break;
                     }
@@ -144,8 +177,21 @@ impl Files {
             }
             "enter" | "space" => match m.picked.and_then(|i| m.act(i)) {
                 Some(act) => self.act(act, window, cx),
-                None => self.menu = None,
+                None => match m.picked {
+                    Some(i) => self.choose(i, cx),
+                    None => self.menu = None,
+                },
             },
+            "left" | "backspace" if m.go_back() => {}
+            "right" => {
+                let more = m.picked.filter(|i| matches!(&m.lines[*i], Line::Extra(x, _) if !x.below.is_empty()) || matches!(m.act(*i), Some(Act::More | Act::OpenWith)));
+                match more.map(|i| (i, m.act(i))) {
+                    Some((_, Some(act))) => self.act(act, window, cx),
+                    Some((i, None)) => self.choose(i, cx),
+                    None => {}
+                }
+            }
+            "left" => {}
             "escape" => self.menu = None,
             _ => {
                 self.menu = None;
@@ -155,6 +201,85 @@ impl Files {
         }
         cx.notify();
         true
+    }
+
+    /// Asks other programs what they offer for the selected files, or which of them open `file`.
+    /// The answer takes the place of the lines in this menu.
+    pub fn ask_others(&mut self, mut menu: Open, file: Option<PathBuf>, window: &Window) {
+        self.undos += 1;
+        let turn = self.undos;
+        let (tx, trouble) = (self.tx.clone(), self.tx.clone());
+        let side = (18. * window.scale_factor()).round() as u32;
+        if demo() {
+            _ = tx.try_send(Word::Extras(turn, super::demo::extras(file.is_some())));
+        } else {
+            let tell: ask::Tell = Box::new(move |all| _ = tx.send_blocking(Word::Extras(turn, all)));
+            let say: ask::Say = Box::new(move |why| {
+                _ = trouble.send_blocking(Word::Extras(turn, vec![]));
+                _ = trouble.send_blocking(Word::Trouble(why));
+            });
+            menu.choose = Some(match &file {
+                Some(f) => ask::programs(self.window, f.clone(), side, tell, say),
+                None => {
+                    let (mut paths, folder) = (self.tab().paths(), self.tab().path.clone());
+                    if paths.is_empty() {
+                        paths.push(folder.clone());
+                    }
+                    ask::extras(self.window, paths, folder, tell, say)
+                }
+            });
+        }
+        let title = if file.is_some() { "Open with" } else { "More options" };
+        let before = std::mem::replace(&mut menu.lines, vec![Line::Back(title.into()), Line::Rule, Line::Words("Asking the programs…")]);
+        menu.before.push(before);
+        (menu.turn, menu.picked) = (turn, None);
+        self.menu = Some(menu);
+    }
+
+    /// The answer is there.
+    pub fn others(&mut self, turn: u64, all: Vec<Extra>, cx: &mut Context<Self>) {
+        let Some(m) = self.menu.as_mut().filter(|m| m.turn == turn && m.lines.iter().any(|l| matches!(l, Line::Words(_)))) else { return };
+        m.lines.truncate(2);
+        if all.is_empty() {
+            m.lines.push(Line::Words("No program offers more"));
+        }
+        self.signs.drain(..).for_each(|p| cx.drop_image(p, None));
+        m.lines.extend(all.into_iter().map(|x| Self::extra(x, &mut self.signs)));
+        cx.notify();
+    }
+
+    fn extra(mut x: Extra, signs: &mut Vec<Arc<RenderImage>>) -> Line {
+        if x.rule {
+            return Line::Rule;
+        }
+        let sign = x.picture.take().map(|p| dust::picture(p.w, p.h, Arc::try_unwrap(p.bgra).unwrap_or_else(|b| b.to_vec())));
+        signs.extend(sign.clone());
+        Line::Extra(x, sign)
+    }
+
+    /// Takes a line that is no matter of ours.
+    fn choose(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(m) = &mut self.menu else { return };
+        match m.lines.get(i) {
+            Some(Line::Back(_)) => _ = m.go_back(),
+            Some(Line::Extra(x, _)) if !x.below.is_empty() => {
+                let mut lines = vec![Line::Back(x.label.clone()), Line::Rule];
+                lines.extend(x.below.clone().into_iter().map(|x| Self::extra(x, &mut self.signs)));
+                let before = std::mem::replace(&mut m.lines, lines);
+                m.before.push(before);
+                m.picked = None;
+            }
+            Some(Line::Extra(x, _)) => {
+                let (id, label, choose) = (x.id, x.label.clone(), m.choose.take());
+                self.menu = None;
+                match choose.filter(|_| !away()) {
+                    Some(c) => _ = c.send(id),
+                    None => self.say(format!("“{label}” would run now"), false, cx),
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Does what a line says. With `stay` the menu opens again, because who tries sizes wants
@@ -177,6 +302,27 @@ impl Files {
             div().id(("line", i)).h(px(31.)).px(px(9.)).flex().items_center().gap(px(10.)).rounded(px(8.)).when(picked, |d| d.bg(ink(0.09))).map(|d| if on { d.cursor_pointer().hover(|s| s.bg(ink(0.09))) } else { d.opacity(0.35) })
         };
         match l {
+            Line::Words(words) => note(*words).px(px(9.)).py(px(8.)).text_size(pt(12.5)).into_any_element(),
+            Line::Back(label) => base(true)
+                .child(icon("back", 16., ink(0.75)))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx)))
+                .into_any_element(),
+            Line::Extra(x, sign) => {
+                let sign = div().size(px(18.)).mx(px(-1.)).flex_none().flex().items_center().justify_center().map(|d| match sign {
+                    Some(p) => {
+                        // Never larger than it was made, and in its own shape.
+                        let (s, room) = (p.size(0), 18.);
+                        let (w, h) = (s.width.0.max(1) as f32, s.height.0.max(1) as f32);
+                        let by = (room / w).min(room / h).min(1.);
+                        d.child(picture(p.clone(), 0.).w(px(w * by)).h(px(h * by)))
+                    }
+                    None if x.on => d.child(icon("check", 15., blue())),
+                    None => d,
+                });
+                let d = base(x.able).child(sign).child(div().flex_1().min_w_0().truncate().child(x.label.clone())).when(!x.below.is_empty(), |d| d.child(div().flex_none().text_color(ink(FAINT)).child(MORE)));
+                if x.able { d.on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx))).into_any_element() } else { d.into_any_element() }
+            }
             Line::Rule => div().h(px(1.)).mx(px(8.)).my(px(5.)).bg(ink(0.07)).into_any_element(),
             Line::Row(symbol, label, key, act, on) => {
                 let d = base(*on).child(icon(symbol, 16., ink(0.75))).child(div().flex_1().min_w_0().truncate().child(label.clone())).child(div().flex_none().text_size(pt(11.)).text_color(ink(FAINT)).child(*key));
@@ -203,6 +349,12 @@ impl Files {
         if self.look.is_some() {
             let look = self.look_panel(window, cx);
             all.push(deferred(cover("look", 0.45).flex().items_center().justify_center().on_any_mouse_down(cx.listener(|this, _, _, cx| this.shut_look(cx))).child(look)).with_priority(1).into_any_element());
+        }
+        if let Some(about) = self.about_panel(window, cx) {
+            all.push(deferred(cover("about", 0.45).flex().items_center().justify_center().on_any_mouse_down(cx.listener(|this, _, _, cx| this.shut_about(cx))).child(about)).with_priority(1).into_any_element());
+        }
+        if self.menu.is_none() {
+            self.signs.drain(..).for_each(|p| cx.drop_image(p, None));
         }
         if let Some(a) = &self.ask {
             let what = match &a.paths[..] {
@@ -239,7 +391,8 @@ impl Files {
         }
         if let Some(m) = &self.menu {
             let lines: Vec<_> = m.lines.iter().enumerate().map(|(i, l)| self.menu_line(i, l, m.picked == Some(i), cx)).collect();
-            let menu = panel().w(px(WIDE + 24. * (self.store.text as f32 / 100. - 1.))).p(px(6.)).text_size(pt(13.)).occlude().children(lines);
+            let wide = if m.before.is_empty() { WIDE } else { WIDE + 28. };
+            let menu = panel().w(px(wide + 24. * (self.store.text as f32 / 100. - 1.))).max_h(window.viewport_size().height - px(16.)).p(px(6.)).text_size(pt(13.)).occlude().id("menu-lines").overflow_y_scroll().children(lines.into_iter().map(|l| div().flex_none().child(l)));
             let menu = menu.with_animation("menu-in", Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()), |d, t| d.opacity(t));
             let shut = cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 this.menu = None;

@@ -7,7 +7,9 @@ mod dust;
 mod hub;
 mod keep;
 mod looks;
+mod sea;
 mod sys;
+mod turns;
 mod ui;
 
 use gpui::*;
@@ -42,6 +44,7 @@ fn main() {
         ["--stage", ..] => return run(move |cx| stage(&args[1..], cx)),
         ["--trial"] => {
             desk::TRIAL.store(true, std::sync::atomic::Ordering::SeqCst);
+            sea::start();
             return run(bars);
         }
         [word @ ("--files" | "--tasks" | "--clean"), ..] => {
@@ -51,6 +54,9 @@ fn main() {
             }
             if !app::demo() {
                 ui::paint_all(keep::Keep::load().look.colour);
+            }
+            if app::waves() {
+                sea::start();
             }
             run(move |cx| app::main(&word, rest, cx));
             // Whatever is being deleted together is deleted together.
@@ -67,6 +73,7 @@ fn main() {
     if let Err(e) = desk::start_guard() {
         return eprintln!("The guard did not start: {e}");
     }
+    sea::start();
     run(bars);
     keep::Keep::finish();
     desk::release_all();
@@ -77,6 +84,10 @@ fn main() {
 /// Wakes the driver of the graphics card while GPUI still looks at the fonts. Otherwise one
 /// waits for the other, and every window opens later.
 fn warm() {
+    // The waves have woken it already.
+    if sea::there() {
+        return;
+    }
     use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
     std::thread::spawn(|| {
         let mut device = None;
@@ -136,10 +147,11 @@ fn bars(cx: &mut App) {
     let screens = desk::screens();
     let Some(main) = screens.first() else { return cx.quit() };
     let hub = cx.new(|cx| Hub::new(false, main.scale, cx));
+    sys::keys::start(hub.read(cx).sender());
     if !desk::TRIAL.load(std::sync::atomic::Ordering::SeqCst) {
-        sys::keys::start(hub.read(cx).sender());
         desk::watch_taskbar();
     }
+    ui::switch::tend(&hub, cx);
     let all = cx.new(|_| Bars::default());
     arrange(&all, &hub, cx);
     // A film gets its screen for itself.
@@ -252,6 +264,7 @@ fn arrange(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
             });
             if let Some((at, now)) = at {
                 sheet::place(at, now.all[0], now.top, w, now.all[3] - now.top, false);
+                sea::again();
                 desk::reserve(at.0 as isize, &now);
                 // Windows' own bar leaves once ours is there.
                 desk::taskbar(false);
@@ -288,6 +301,7 @@ fn stand(all: &Entity<Bars>, hub: &Entity<Hub>, moved: &[isize], cx: &mut App) {
                 // Drawn right away, so that the bar is not seen in its old place within the new window.
                 _ = RedrawWindow(Some(HWND(h.0)), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
             }
+            sea::again();
             if moved.contains(&s.monitor) {
                 desk::reserve(h.0 as isize, &s);
             }
@@ -301,9 +315,14 @@ fn veil(all: &Entity<Bars>, hub: &Entity<Hub>, cx: &mut App) {
     for (s, window) in all.read(cx).open.clone() {
         let hide = revealed && s.main || full.contains(&s.monitor);
         if all.update(cx, |a, _| a.hidden.insert(s.monitor, hide)).unwrap_or(false) != hide {
+            // Nothing stands above a bar that is not there.
+            if hide && hub.read(cx).open.as_ref().is_some_and(|o| o.monitor == s.monitor && matches!(o.panel, hub::Panel::Peek(_) | hub::Panel::Song)) {
+                sheet::close(hub, cx);
+            }
             _ = window.update(cx, |_, window, _| {
                 if let Some(h) = sheet::hwnd(window) {
                     unsafe { _ = ShowWindowAsync(HWND(h.0), if hide { SW_HIDE } else { SW_SHOWNOACTIVATE }) };
+                    sea::again();
                 }
             });
         }

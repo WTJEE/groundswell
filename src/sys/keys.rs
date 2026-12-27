@@ -1,6 +1,7 @@
 //! The Windows key, shortcuts sent to Windows, and picking a colour from the screen.
 
-use super::{Event, Tx, thread};
+use super::{Event, Tx, tab, thread};
+use crate::turns::Held;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
@@ -15,6 +16,9 @@ pub const OWN: usize = 0x6E5_3E11;
 pub static WIN_KEY: AtomicBool = AtomicBool::new(true);
 /// Whether the Windows key with E opens our Files.
 pub static WIN_E: AtomicBool = AtomicBool::new(true);
+/// Whether Ctrl, Shift and Escape open our Tasks.
+pub static WIN_T: AtomicBool = AtomicBool::new(true);
+static HELD_ESCAPE: AtomicBool = AtomicBool::new(false);
 /// E is held down, and Windows does not know.
 static HELD: AtomicBool = AtomicBool::new(false);
 static TELL: OnceLock<Tx> = OnceLock::new();
@@ -37,6 +41,17 @@ pub fn with_win(key: u8) {
 unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+        if code >= 0 && k.dwExtraInfo != OWN {
+            let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+            let up = matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            // The state of the keys is asked for only where it matters.
+            let tab = k.vkCode == VK_TAB.0 as u32;
+            let held = Held { alt: k.flags.contains(LLKHF_ALTDOWN), shift: tab && down(VK_SHIFT), ctrl: tab && down(VK_CONTROL), win: tab && (down(VK_LWIN) || down(VK_RWIN)) };
+            if tab::key(k.vkCode, up, held) {
+                MORE.store(true, Relaxed);
+                return LRESULT(1);
+            }
+        }
         if code >= 0 && k.dwExtraInfo != OWN && k.vkCode == VK_E.0 as u32 {
             let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
             if matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP) {
@@ -53,6 +68,22 @@ unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 SendInput(&[stroke(mask, false), stroke(mask, true)], size_of::<INPUT>() as i32);
                 if let Some(tx) = TELL.get() {
                     _ = tx.try_send(Event::Explore);
+                }
+                return LRESULT(1);
+            }
+        }
+        if code >= 0 && k.dwExtraInfo != OWN && k.vkCode == VK_ESCAPE.0 as u32 {
+            let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+            if matches!(w.0 as u32, WM_KEYUP | WM_SYSKEYUP) {
+                if HELD_ESCAPE.swap(false, Relaxed) {
+                    return LRESULT(1);
+                }
+            } else if HELD_ESCAPE.load(Relaxed) {
+                return LRESULT(1);
+            } else if WIN_T.load(Relaxed) && down(VK_CONTROL) && down(VK_SHIFT) && ![VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down) {
+                HELD_ESCAPE.store(true, Relaxed);
+                if let Some(tx) = TELL.get() {
+                    _ = tx.try_send(Event::Tasks);
                 }
                 return LRESULT(1);
             }
@@ -89,13 +120,22 @@ unsafe extern "system" fn key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 pub fn start(tx: Tx) {
-    _ = TELL.set(tx);
+    _ = TELL.set(tx.clone());
     thread("keys", || unsafe {
-        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), None, 0).is_err() {
+        tab::listen(tx);
+        if super::desk::looking_only() {
+            // A trial leaves the keyboard alone.
+            eprintln!("switch: thread {}", windows::Win32::System::Threading::GetCurrentThreadId());
+        } else if SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), None, 0).is_err() {
             return;
         }
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == tab::PRETEND && super::desk::looking_only() {
+                tab::pretend(m.wParam.0, m.lParam.0);
+            }
+            DispatchMessageW(&m);
+        }
     });
 }
 

@@ -36,6 +36,8 @@ pub struct Entry<'a> {
     pub name: &'a [u16],
     /// What it takes on the disk, not what it would hold.
     pub size: u64,
+    /// What it holds.
+    pub long: u64,
     pub folder: bool,
     /// A link, a junction or a mounted drive: something that leads elsewhere.
     pub link: bool,
@@ -80,6 +82,7 @@ pub fn list(path: &[u16], room: &mut Room, mut f: impl FnMut(Entry)) -> Result<(
                 f(Entry {
                     name,
                     size: e.AllocationSize.max(0) as u64,
+                    long: e.EndOfFile.max(0) as u64,
                     folder: has(FILE_ATTRIBUTE_DIRECTORY),
                     // For links the size of the extended attributes is the kind of link. One bit says that it stands for something else.
                     link: has(FILE_ATTRIBUTE_REPARSE_POINT) && e.EaSize & 0x2000_0000 != 0,

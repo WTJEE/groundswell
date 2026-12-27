@@ -89,7 +89,8 @@ unsafe fn outputs(all: &IMMDeviceEnumerator) -> Result<Vec<(String, String)>> {
     }
 }
 
-/// The level arrives thirty times a second while something can be heard, and rests otherwise.
+/// The level arrives thirty times a second while something can be heard and moves the waves,
+/// and rests otherwise.
 pub fn start(tx: Tx) -> mpsc::Sender<Do> {
     let (send, orders) = mpsc::channel();
     thread("sound", move || unsafe {
@@ -102,7 +103,8 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
         let since = |t: Option<Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
         let mut list = vec![];
         loop {
-            let awake = since(heard) < Duration::from_millis(3200);
+            // It does not matter how loud a game is, which has the screen to itself.
+            let awake = since(heard) < Duration::from_millis(3200) && crate::sea::listens();
             let order = match orders.recv_timeout(Duration::from_millis(if awake { 33 } else { 180 })) {
                 Ok(o) => Some(o),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -139,7 +141,8 @@ pub fn start(tx: Tx) -> mpsc::Sender<Do> {
             if level > 0.002 {
                 heard = Some(Instant::now());
             }
-            if (awake || level > 0.002) && tx.send_blocking(Event::Level(level)).is_err() {
+            // Mostly the waves take it, and the bar need not even know.
+            if (awake || level > 0.002) && !crate::sea::hear(level) && tx.send_blocking(Event::Level(level)).is_err() {
                 return;
             }
             again |= since(checked) > Duration::from_millis(350);

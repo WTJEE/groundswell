@@ -128,7 +128,7 @@ impl Render for Stage {
                 let left = (x - w / 2.).clamp(10., (wide - w - 10.).max(10.));
                 let floor = if *p == Panel::Look { look::LIFT } else { high };
                 let h = h.min(tall - floor - 10.);
-                div().absolute().left(px(left)).top(px(tall - floor - 5. - h)).w(px(w)).h(px(h)).flex().flex_col().justify_end().child(sheet::frame(SharedString::from(format!("{p:?}")), v.clone(), sheet::shape(p), false))
+                div().absolute().left(px(left)).top(px(tall - floor - 5. - h)).w(px(w)).h(px(h)).flex().flex_col().justify_end().child(sheet::frame(SharedString::from(format!("{p:?}")), v.clone(), sheet::shape(p), sheet::Motion::Arrive))
             })
             .collect();
         let light = |x: f32, y: f32, w: f32, h: f32, c: u32, a: f32| {

@@ -12,6 +12,8 @@ pub struct Store {
     pub grid: bool,
     pub sort: Sort,
     pub hidden: bool,
+    /// How much is in each folder.
+    pub sizes: bool,
     pub pinned: Vec<PathBuf>,
     /// Width and height of the window in points.
     pub window: (f32, f32),
@@ -30,6 +32,7 @@ impl Default for Store {
             grid: false,
             sort: Sort { by: By::Name, down: false },
             hidden: false,
+            sizes: true,
             pinned: vec![],
             window: (1080., 680.),
             text: 105,
@@ -82,6 +85,7 @@ impl Store {
             grid: newer(&self.grid, &base.grid, now.grid),
             sort: newer(&self.sort, &base.sort, now.sort),
             hidden: newer(&self.hidden, &base.hidden, now.hidden),
+            sizes: newer(&self.sizes, &base.sizes, now.sizes),
             pinned,
             window: newer(&self.window, &base.window, now.window),
             text: newer(&self.text, &base.text, now.text),
